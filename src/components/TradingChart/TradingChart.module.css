@@ -1,0 +1,161 @@
+.container {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  background: var(--bg-color, #1a1a2e);
+  color: var(--text-color, #d1d4dc);
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+}
+
+.container[data-theme="dark"] {
+  --bg-color: #1a1a2e;
+  --text-color: #d1d4dc;
+  --text-muted: #758696;
+  --border-color: #2a2a3e;
+  --toolbar-bg: #1a1a2e;
+  --button-bg: #2a2a3e;
+  --hover-bg: #3a3a4e;
+  --active-bg: #2196f3;
+}
+
+.container[data-theme="light"] {
+  --bg-color: #ffffff;
+  --text-color: #191919;
+  --text-muted: #787b86;
+  --border-color: #e1e3eb;
+  --toolbar-bg: #f8f9fa;
+  --button-bg: #f0f0f0;
+  --hover-bg: #e0e0e0;
+  --active-bg: #2196f3;
+}
+
+.chartArea {
+  display: flex;
+  flex: 1;
+  overflow: hidden;
+}
+
+.sideToolbar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 180px;
+  min-width: 180px;
+  padding: 8px;
+  background: var(--toolbar-bg);
+  border-right: 1px solid var(--border-color);
+  overflow-y: auto;
+}
+
+.chartsContainer {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  overflow: hidden;
+}
+
+.mainChart {
+  flex: 1;
+  min-height: 300px;
+}
+
+.loading,
+.error,
+.placeholder {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  padding: 16px 24px;
+  border-radius: 8px;
+  font-size: 14px;
+  z-index: 10;
+}
+
+.loading {
+  background: var(--button-bg);
+  color: var(--text-color);
+}
+
+.error {
+  background: rgba(239, 83, 80, 0.2);
+  color: #ef5350;
+  border: 1px solid #ef5350;
+}
+
+.placeholder {
+  background: var(--button-bg);
+  color: var(--text-muted);
+  text-align: center;
+}
+
+.crosshairInfo {
+  position: fixed;
+  bottom: 16px;
+  right: 16px;
+  padding: 8px 12px;
+  background: var(--button-bg);
+  border: 1px solid var(--border-color);
+  border-radius: 4px;
+  font-size: 12px;
+  font-family: monospace;
+  color: var(--text-color);
+}
+
+/* OHLCV Display - TradingView style */
+.ohlcvDisplay {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 6px 10px;
+  background: rgba(26, 26, 46, 0.85);
+  border-radius: 4px;
+  z-index: 20;
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, monospace;
+  font-size: 12px;
+  backdrop-filter: blur(4px);
+}
+
+[data-theme="light"] .ohlcvDisplay {
+  background: rgba(255, 255, 255, 0.9);
+}
+
+.ohlcvItem {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.ohlcvLabel {
+  color: var(--text-muted, #758696);
+  font-weight: 500;
+}
+
+.ohlcvValue {
+  color: var(--text-color, #d1d4dc);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.ohlcvValue[data-positive="true"] {
+  color: #26a69a;
+}
+
+.ohlcvValue[data-negative="true"] {
+  color: #ef5350;
+}
+
+.pendingHint {
+  margin-top: 8px;
+  padding: 6px 8px;
+  background: var(--active-bg, #2196f3);
+  border-radius: 4px;
+  font-size: 10px;
+  color: #fff;
+  text-align: center;
+}
