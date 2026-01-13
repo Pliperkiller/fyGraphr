@@ -1,12 +1,13 @@
-import { useRef, useEffect, useCallback, useState } from 'react';
+import { useRef, useEffect, useCallback, useState, useMemo, forwardRef, useImperativeHandle } from 'react';
 import { v4 as uuidv4 } from 'uuid';
 import type { Time } from 'lightweight-charts';
-import { CandlestickChart, type CandlestickChartRef, type OHLCVCrosshairData } from '../CandlestickChart';
+import { CandlestickChart, type CandlestickChartRef, type OHLCVCrosshairData, type LogicalRange } from '../CandlestickChart';
 import { RSIPanel } from '../IndicatorPanels/RSIPanel';
 import { MACDPanel } from '../IndicatorPanels/MACDPanel';
 import { AnnotationToolbar, AnnotationEditor, AnnotationsList } from '../Annotations';
 import { ChartToolbar, IndicatorConfigModal, ActiveIndicatorsList } from '../Controls';
 import { useChartData, useIndicators, useAnnotations, usePersistence } from '../../hooks';
+import { useTrades, TradeOverlay, convertBacktestTradesToTrades, convertTradesToAnnotations, type BacktestTrade } from '../../integrations/tradloop';
 import type {
   Theme,
   ThemeColors,
@@ -24,19 +25,30 @@ import type {
 import { DARK_THEME, LIGHT_THEME } from '../../types';
 import styles from './TradingChart.module.css';
 
+// Interfaz para exponer métodos del TradingChart
+export interface TradingChartRef {
+  navigateToTime: (timestamp: number) => void;
+}
+
 interface TradingChartProps {
   initialData?: OHLCVData[];
   initialConfig?: Partial<ChartConfig>;
   onConfigChange?: (config: ChartConfig) => void;
   className?: string;
+  /** Trades de backtest para visualizar automaticamente en el grafico */
+  backtestTrades?: BacktestTrade[];
+  /** ID del trade seleccionado para resaltar en el grafico */
+  selectedTradeId?: number | null;
 }
 
-export function TradingChart({
+export const TradingChart = forwardRef<TradingChartRef, TradingChartProps>(function TradingChart({
   initialData,
   initialConfig,
   onConfigChange,
   className,
-}: TradingChartProps) {
+  backtestTrades,
+  selectedTradeId,
+}, ref) {
   const chartRef = useRef<CandlestickChartRef>(null);
   const dataLoadedRef = useRef(false);
   const isUpdatingPreviewRef = useRef(false);
@@ -45,6 +57,30 @@ export function TradingChart({
   const [symbol, setSymbol] = useState(initialConfig?.symbol || '');
   const [indicators, setIndicators] = useState<IndicatorConfig[]>(initialConfig?.indicators || []);
   const [crosshairData, setCrosshairData] = useState<OHLCVCrosshairData | null>(null);
+  const crosshairDataRef = useRef<OHLCVCrosshairData | null>(null); // Ref para evitar re-renders en calculos
+  const [visibleLogicalRange, setVisibleLogicalRange] = useState<LogicalRange | null>(null);
+
+  // Estado de drag para anotaciones
+  type DragType =
+    | 'vertical' | 'horizontal'
+    | 'diagonal-body' | 'diagonal-start' | 'diagonal-end'
+    | 'rect-body' | 'rect-tl' | 'rect-tr' | 'rect-bl' | 'rect-br';
+
+  interface DragState {
+    isDragging: boolean;
+    draggedId: string | null;
+    dragType: DragType | null;
+    initialPoint: { time: Time; price: number } | null;
+    // Para líneas de tendencia y rectángulos, guardar el delta entre puntos
+    startToEndDelta?: { timeDelta: number; priceDelta: number };
+  }
+
+  const [dragState, setDragState] = useState<DragState>({
+    isDragging: false,
+    draggedId: null,
+    dragType: null,
+    initialPoint: null,
+  });
 
   // Modal de indicadores
   const [modalOpen, setModalOpen] = useState(false);
@@ -58,10 +94,176 @@ export function TradingChart({
 
   const { data, candleData, volumeData, hasVolume, isLoading, error, loadCSV, setData } = useChartData(themeColors);
   const calculatedIndicators = useIndicators(data, indicators);
+
+  // Exponer métodos del componente a través del ref
+  useImperativeHandle(ref, () => ({
+    navigateToTime: (timestamp: number) => {
+      if (!chartRef.current) return;
+      // Calcular un rango visible centrado en el timestamp
+      // Mostrar aproximadamente 50 velas alrededor del punto
+      const rangeHalf = 25 * 3600; // 25 horas para timeframe 1h (ajustar según necesidad)
+      const from = (timestamp - rangeHalf) as Time;
+      const to = (timestamp + rangeHalf) as Time;
+      chartRef.current.setVisibleRange(from, to);
+    },
+  }), []);
+
+  // ============ VIRTUALIZACION: Windowing de velas ============
+  // Constantes de configuracion
+  const WINDOW_SIZE = 2000;  // Total de velas en ventana (aumentado para mejor cobertura)
+  const WINDOW_PADDING = 500; // Velas extra antes/despues del area visible
+  const MIN_DATA_FOR_WINDOWING = 3000; // Minimo de velas para activar windowing
+
+  // Estados para windowing
+  const [dataOffset, setDataOffset] = useState(0);
+  const windowUpdatePendingRef = useRef(false);
+
+  // Determinar si se debe usar windowing
+  const useWindowing = candleData.length > MIN_DATA_FOR_WINDOWING;
+
+  // Asegurar que candleData esta ordenado por tiempo y sin duplicados
+  const sortedCandleData = useMemo(() => {
+    if (candleData.length <= 1) return candleData;
+
+    // Verificar si ya esta ordenado y sin duplicados
+    let needsProcessing = false;
+    for (let i = 1; i < candleData.length; i++) {
+      if ((candleData[i].time as number) <= (candleData[i - 1].time as number)) {
+        needsProcessing = true;
+        break;
+      }
+    }
+
+    if (!needsProcessing) return candleData;
+
+    // Ordenar y eliminar duplicados (mantener el ultimo valor para cada timestamp)
+    console.warn('CandleData needs sorting/deduplication...');
+    const sorted = [...candleData].sort((a, b) => (a.time as number) - (b.time as number));
+
+    // Deduplicar manteniendo el ultimo valor para cada timestamp
+    const deduped: typeof candleData = [];
+    for (let i = 0; i < sorted.length; i++) {
+      const current = sorted[i];
+      const next = sorted[i + 1];
+      // Solo agregar si es el ultimo con este timestamp
+      if (!next || (current.time as number) !== (next.time as number)) {
+        deduped.push(current);
+      }
+    }
+
+    return deduped;
+  }, [candleData]);
+
+  // Calcular datos de ventana - usando solo dataOffset para evitar inconsistencias
+  const windowedCandleData = useMemo(() => {
+    if (!useWindowing) return sortedCandleData;
+
+    // Usar dataOffset para determinar la ventana
+    const windowStart = dataOffset;
+    const windowEnd = Math.min(sortedCandleData.length, dataOffset + WINDOW_SIZE);
+
+    return sortedCandleData.slice(windowStart, windowEnd);
+  }, [sortedCandleData, dataOffset, useWindowing]);
+
+  // Calcular volume data para la ventana - usando mismo offset que candles
+  const windowedVolumeData = useMemo(() => {
+    if (!useWindowing || !hasVolume) return volumeData;
+
+    const windowStart = dataOffset;
+    const windowEnd = Math.min(volumeData.length, dataOffset + WINDOW_SIZE);
+    // Nota: volumeData deberia tener el mismo orden que candleData
+
+    return volumeData.slice(windowStart, windowEnd);
+  }, [volumeData, hasVolume, dataOffset, useWindowing]);
+
+  // Actualizar offset cuando el usuario navega cerca del borde de la ventana
+  const updateWindowOffset = useCallback((range: LogicalRange) => {
+    if (!useWindowing || windowUpdatePendingRef.current) return;
+    if (sortedCandleData.length === 0) return;
+
+    // range.from y range.to son indices relativos a windowedCandleData (0-indexed)
+    // Convertir a indices absolutos sumando dataOffset
+    const absoluteFrom = Math.floor(range.from) + dataOffset;
+    const absoluteTo = Math.ceil(range.to) + dataOffset;
+
+    // Calcular el centro visible en coordenadas absolutas
+    const absoluteCenter = Math.floor((absoluteFrom + absoluteTo) / 2);
+
+    // Verificar si el usuario esta viendo fuera de la ventana actual
+    // o cerca de los bordes
+    const windowEnd = dataOffset + WINDOW_SIZE;
+    const isNearStart = absoluteFrom < dataOffset + WINDOW_PADDING;
+    const isNearEnd = absoluteTo > windowEnd - WINDOW_PADDING;
+    const isOutsideWindow = absoluteFrom < dataOffset || absoluteTo > windowEnd;
+
+    if (isOutsideWindow || isNearStart || isNearEnd) {
+      // Calcular nueva ventana centrada en el area visible
+      // con padding extra para permitir scroll suave
+      const idealWindowStart = Math.max(0, Math.min(
+        sortedCandleData.length - WINDOW_SIZE,
+        absoluteCenter - Math.floor(WINDOW_SIZE / 2)
+      ));
+
+      // Solo actualizar si el cambio es significativo (evitar micro-updates)
+      const offsetDiff = Math.abs(idealWindowStart - dataOffset);
+      if (offsetDiff > 50) {
+        windowUpdatePendingRef.current = true;
+        setDataOffset(idealWindowStart);
+
+        // Usar setTimeout para permitir que React actualice el chart
+        setTimeout(() => {
+          windowUpdatePendingRef.current = false;
+        }, 100);
+      }
+    }
+  }, [useWindowing, dataOffset, sortedCandleData.length]);
+
+  // ============ FILTRADO DE ANOTACIONES POR VENTANA ============
+  // Filtrar anotaciones para solo renderizar las que estan en la ventana visible
+  const visibleAnnotations = useMemo(() => {
+    // Si no hay visibleLogicalRange o pocos datos, mostrar todas las anotaciones
+    if (!visibleLogicalRange || sortedCandleData.length === 0) {
+      return null; // null significa "usar annotations original"
+    }
+
+    // Obtener timestamps de la ventana visible actual
+    // Usamos un padding extra para evitar que las lineas desaparezcan abruptamente
+    const ANNOTATION_PADDING = 50; // velas extra a cada lado
+    const startIndex = Math.max(0, Math.floor(visibleLogicalRange.from) - ANNOTATION_PADDING + dataOffset);
+    const endIndex = Math.min(sortedCandleData.length - 1, Math.ceil(visibleLogicalRange.to) + ANNOTATION_PADDING + dataOffset);
+
+    const windowStartTime = sortedCandleData[startIndex]?.time as number;
+    const windowEndTime = sortedCandleData[endIndex]?.time as number;
+
+    if (!windowStartTime || !windowEndTime) {
+      return null;
+    }
+
+    return {
+      windowStartTime,
+      windowEndTime,
+    };
+  }, [visibleLogicalRange, sortedCandleData, dataOffset]);
+
+  // Extraer valores primitivos para evitar re-renders innecesarios
+  const windowStartTime = visibleAnnotations?.windowStartTime ?? null;
+  const windowEndTime = visibleAnnotations?.windowEndTime ?? null;
+
+  // Funcion helper para verificar si una anotacion esta en la ventana
+  const isInWindow = useCallback((startTime: number, endTime?: number): boolean => {
+    if (windowStartTime === null || windowEndTime === null) return true; // Sin filtro, mostrar todo
+
+    const end = endTime || startTime;
+
+    // Incluir si alguna parte de la anotacion esta en la ventana
+    return !(end < windowStartTime || startTime > windowEndTime);
+  }, [windowStartTime, windowEndTime]);
+  // ============ FIN FILTRADO DE ANOTACIONES ============
+
   const {
     annotations,
     activeTool,
-    selectedId,
+    selectedIds,
     pendingPoint,
     setActiveTool,
     addLine,
@@ -69,9 +271,11 @@ export function TradingChart({
     addMarker,
     updateMarker,
     addRectangle,
+    updateRectangle,
     addText,
     updateText,
     selectAnnotation,
+    toggleSelection,
     removeSelected,
     removeAnnotation,
     setPendingPoint,
@@ -84,6 +288,333 @@ export function TradingChart({
     timeframe: initialConfig?.timeframe || '1h',
   });
 
+  // Trade overlay state
+  const [showTradeOverlay, setShowTradeOverlay] = useState(false);
+
+  // Detectar IP del servidor - usa la misma IP desde donde se carga el frontend
+  const apiBaseUrl = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1'
+    ? 'http://localhost:8000'
+    : `http://${window.location.hostname}:8000`;
+
+  const {
+    trades,
+    isLoading: tradesLoading,
+    error: tradesError,
+    performance,
+    displayOptions: tradeDisplayOptions,
+    strategies,
+    selectedStrategy,
+    tradeAnnotations,
+    stats: tradeStats,
+    fetchStrategies,
+    fetchTrades,
+    fetchPerformance,
+    setDisplayOptions: setTradeDisplayOptions,
+    clearTrades,
+  } = useTrades({ apiBaseUrl, autoFetchStrategies: false });
+
+  // Combinar anotaciones de trades con anotaciones manuales
+  useEffect(() => {
+    if (trades.length > 0 && tradeAnnotations.lines.length > 0) {
+      // Filtrar anotaciones que no son de trades y agregar las de trades
+      setAnnotations({
+        lines: [
+          ...annotations.lines.filter((l) => !l.id.startsWith('trade-')),
+          ...tradeAnnotations.lines,
+        ],
+        markers: annotations.markers,
+        rectangles: [
+          ...annotations.rectangles.filter((r) => !r.id.startsWith('trade-')),
+          ...tradeAnnotations.rectangles,
+        ],
+        texts: [
+          ...annotations.texts.filter((t) => !t.id.startsWith('trade-')),
+          ...tradeAnnotations.texts,
+        ],
+      });
+    }
+  }, [tradeAnnotations]);
+
+  // Mostrar trades de backtest automaticamente cuando se reciben
+  useEffect(() => {
+    if (!backtestTrades || backtestTrades.length === 0) return;
+
+    // Convertir BacktestTrade[] a Trade[] y luego a anotaciones
+    const convertedTrades = convertBacktestTradesToTrades(backtestTrades);
+    const backtestAnnotations = convertTradesToAnnotations(convertedTrades, {
+      showConnectingLines: true,
+      showLabels: backtestTrades.length <= 20,
+      highlightProfitable: backtestTrades.length <= 30,
+    });
+
+    // Filtrar anotaciones existentes que no son de backtest trades y agregar las nuevas
+    setAnnotations({
+      lines: [
+        ...annotations.lines.filter((l) => !l.id.startsWith('trade-')),
+        ...backtestAnnotations.lines,
+      ],
+      markers: annotations.markers,
+      rectangles: [
+        ...annotations.rectangles.filter((r) => !r.id.startsWith('trade-')),
+        ...backtestAnnotations.rectangles,
+      ],
+      texts: [
+        ...annotations.texts.filter((t) => !t.id.startsWith('trade-')),
+        ...backtestAnnotations.texts,
+      ],
+    });
+  }, [backtestTrades]);
+
+  // Limpiar anotaciones de trades cuando se cierra el panel o se limpian trades
+  const handleClearTrades = useCallback(() => {
+    clearTrades();
+    // Remover anotaciones de trades
+    setAnnotations({
+      lines: annotations.lines.filter((l) => !l.id.startsWith('trade-')),
+      markers: annotations.markers,
+      rectangles: annotations.rectangles.filter((r) => !r.id.startsWith('trade-')),
+      texts: annotations.texts.filter((t) => !t.id.startsWith('trade-')),
+    });
+  }, [clearTrades, annotations, setAnnotations]);
+
+  const handleFetchTrades = useCallback((strategyId: string) => {
+    fetchTrades(strategyId);
+    fetchPerformance(strategyId);
+  }, [fetchTrades, fetchPerformance]);
+
+  // Keyboard shortcuts: ESC para cancelar, Delete/Backspace para borrar seleccionado
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      // No procesar si el foco está en un input
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) {
+        return;
+      }
+
+      if (e.key === 'Escape') {
+        setActiveTool('select');
+        setPendingPoint(null);
+        setDragState({
+          isDragging: false,
+          draggedId: null,
+          dragType: null,
+          initialPoint: null,
+        });
+        // Limpiar preview de línea de tendencia
+        chartRef.current?.removeLine('preview-trend');
+      }
+
+      // Delete o Backspace para borrar objetos seleccionados
+      if ((e.key === 'Delete' || e.key === 'Backspace') && selectedIds.length > 0) {
+        e.preventDefault();
+        removeSelected();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [setActiveTool, setPendingPoint, selectedIds, removeSelected]);
+
+  // mouseup global para terminar drag
+  useEffect(() => {
+    const handleMouseUp = () => {
+      if (dragState.isDragging) {
+        setDragState({
+          isDragging: false,
+          draggedId: null,
+          dragType: null,
+          initialPoint: null,
+        });
+      }
+    };
+    window.addEventListener('mouseup', handleMouseUp);
+    return () => window.removeEventListener('mouseup', handleMouseUp);
+  }, [dragState.isDragging]);
+
+  // mousemove global para drag de líneas diagonales (funciona más allá de las velas)
+  useEffect(() => {
+    if (!dragState.isDragging || !dragState.draggedId) return;
+    if (dragState.dragType !== 'diagonal-start' && dragState.dragType !== 'diagonal-end' && dragState.dragType !== 'diagonal-body') return;
+
+    const draggedId = dragState.draggedId;
+    const dragType = dragState.dragType;
+    const startToEndDelta = dragState.startToEndDelta;
+
+    const handleMouseMove = (e: MouseEvent) => {
+      if (!chartRef.current) return;
+
+      const container = chartRef.current.getContainerElement();
+      if (!container) return;
+
+      const rect = container.getBoundingClientRect();
+      const x = e.clientX - rect.left;
+      const y = e.clientY - rect.top;
+
+      const coords = chartRef.current.coordinatesToPriceAndTime(x, y);
+      if (!coords) return;
+
+      const line = annotationsRef.current.lines.find((l) => l.id === draggedId);
+      if (!line) return;
+
+      switch (dragType) {
+        case 'diagonal-start':
+          updateLine(draggedId, {
+            startPoint: { time: coords.time, price: coords.price },
+          });
+          break;
+
+        case 'diagonal-end':
+          updateLine(draggedId, {
+            endPoint: { time: coords.time, price: coords.price },
+          });
+          break;
+
+        case 'diagonal-body':
+          if (startToEndDelta) {
+            const newStartTime = coords.time as number;
+            updateLine(draggedId, {
+              startPoint: { time: coords.time, price: coords.price },
+              endPoint: {
+                time: (newStartTime + startToEndDelta.timeDelta) as Time,
+                price: coords.price + startToEndDelta.priceDelta,
+              },
+            });
+          }
+          break;
+      }
+    };
+
+    window.addEventListener('mousemove', handleMouseMove);
+    return () => window.removeEventListener('mousemove', handleMouseMove);
+  }, [dragState.isDragging, dragState.draggedId, dragState.dragType, dragState.startToEndDelta, updateLine]);
+
+  // mousemove global para drag de rectángulos
+  useEffect(() => {
+    if (!dragState.isDragging || !dragState.draggedId) return;
+    const rectDragTypes = ['rect-body', 'rect-tl', 'rect-tr', 'rect-bl', 'rect-br'];
+    if (!rectDragTypes.includes(dragState.dragType || '')) return;
+
+    const draggedId = dragState.draggedId;
+    const dragType = dragState.dragType;
+    const startToEndDelta = dragState.startToEndDelta;
+
+    const handleMouseMove = (e: MouseEvent) => {
+      if (!chartRef.current) return;
+
+      const container = chartRef.current.getContainerElement();
+      if (!container) return;
+
+      const rect = container.getBoundingClientRect();
+      const x = e.clientX - rect.left;
+      const y = e.clientY - rect.top;
+
+      const coords = chartRef.current.coordinatesToPriceAndTime(x, y);
+      if (!coords) return;
+
+      const rectangle = annotationsRef.current.rectangles.find((r) => r.id === draggedId);
+      if (!rectangle) return;
+
+      switch (dragType) {
+        case 'rect-tl': // Top-left corner
+          updateRectangle(draggedId, {
+            startPoint: { time: coords.time, price: coords.price },
+          });
+          break;
+
+        case 'rect-br': // Bottom-right corner
+          updateRectangle(draggedId, {
+            endPoint: { time: coords.time, price: coords.price },
+          });
+          break;
+
+        case 'rect-tr': // Top-right corner
+          updateRectangle(draggedId, {
+            startPoint: { time: rectangle.startPoint.time, price: coords.price },
+            endPoint: { time: coords.time, price: rectangle.endPoint.price },
+          });
+          break;
+
+        case 'rect-bl': // Bottom-left corner
+          updateRectangle(draggedId, {
+            startPoint: { time: coords.time, price: rectangle.startPoint.price },
+            endPoint: { time: rectangle.endPoint.time, price: coords.price },
+          });
+          break;
+
+        case 'rect-body':
+          if (startToEndDelta) {
+            const newStartTime = coords.time as number;
+            updateRectangle(draggedId, {
+              startPoint: { time: coords.time, price: coords.price },
+              endPoint: {
+                time: (newStartTime + startToEndDelta.timeDelta) as Time,
+                price: coords.price + startToEndDelta.priceDelta,
+              },
+            });
+          }
+          break;
+      }
+    };
+
+    window.addEventListener('mousemove', handleMouseMove);
+    return () => window.removeEventListener('mousemove', handleMouseMove);
+  }, [dragState.isDragging, dragState.draggedId, dragState.dragType, dragState.startToEndDelta, updateRectangle]);
+
+  // Ref para acceder a las líneas sin causar re-renders
+  const annotationsRef = useRef(annotations);
+  annotationsRef.current = annotations;
+
+  // Actualizar anotación mientras se arrastra
+  useEffect(() => {
+    if (!dragState.isDragging || !dragState.draggedId || !crosshairData) return;
+
+    const line = annotationsRef.current.lines.find((l) => l.id === dragState.draggedId);
+    if (!line) return;
+
+    switch (dragState.dragType) {
+      case 'vertical':
+        // Mover la línea vertical al tiempo del crosshair
+        updateLine(dragState.draggedId, {
+          startPoint: { time: crosshairData.time, price: line.startPoint.price },
+        });
+        break;
+
+      case 'horizontal':
+        // Mover la línea horizontal al precio del crosshair
+        updateLine(dragState.draggedId, {
+          startPoint: { time: line.startPoint.time, price: crosshairData.price },
+        });
+        break;
+
+      case 'diagonal-start':
+        // Mover solo el punto de inicio
+        updateLine(dragState.draggedId, {
+          startPoint: { time: crosshairData.time, price: crosshairData.price },
+        });
+        break;
+
+      case 'diagonal-end':
+        // Mover solo el punto final
+        updateLine(dragState.draggedId, {
+          endPoint: { time: crosshairData.time, price: crosshairData.price },
+        });
+        break;
+
+      case 'diagonal-body':
+        // Mover toda la línea manteniendo la forma
+        if (dragState.startToEndDelta) {
+          const newStartTime = crosshairData.time as number;
+          const newStartPrice = crosshairData.price;
+          updateLine(dragState.draggedId, {
+            startPoint: { time: crosshairData.time, price: newStartPrice },
+            endPoint: {
+              time: (newStartTime + dragState.startToEndDelta.timeDelta) as Time,
+              price: newStartPrice + dragState.startToEndDelta.priceDelta,
+            },
+          });
+        }
+        break;
+    }
+  }, [crosshairData, dragState, updateLine]);
+
   // Cargar datos iniciales
   useEffect(() => {
     if (initialData?.length) {
@@ -91,27 +622,50 @@ export function TradingChart({
     }
   }, [initialData, setData]);
 
-  // Actualizar chart cuando cambian los datos - solo una vez
+  // Estado para rastrear si el offset fue inicializado para los datos actuales
+  const [offsetInitialized, setOffsetInitialized] = useState(false);
+  const prevDataLengthRef = useRef(0);
+
+  // Detectar cuando los datos cambian y resetear estado de inicializacion
   useEffect(() => {
-    if (chartRef.current && candleData.length > 0 && !dataLoadedRef.current) {
-      chartRef.current.setCandleData(candleData);
-      if (hasVolume) {
-        chartRef.current.setVolumeData(volumeData);
+    if (sortedCandleData.length !== prevDataLengthRef.current) {
+      prevDataLengthRef.current = sortedCandleData.length;
+      if (sortedCandleData.length > 0) {
+        setOffsetInitialized(false);
+        dataLoadedRef.current = false;
       }
+    }
+  }, [sortedCandleData.length]);
+
+  // Inicializar offset cuando se cargan datos nuevos (mostrar velas mas recientes)
+  useEffect(() => {
+    if (sortedCandleData.length > 0 && !offsetInitialized) {
+      if (useWindowing) {
+        // Iniciar mostrando las velas mas recientes
+        const start = Math.max(0, sortedCandleData.length - WINDOW_SIZE);
+        setDataOffset(start);
+      }
+      setOffsetInitialized(true);
+    }
+  }, [sortedCandleData.length, useWindowing, offsetInitialized]);
+
+  // Actualizar chart cuando cambian los datos o el offset
+  useEffect(() => {
+    if (!chartRef.current || windowedCandleData.length === 0) return;
+    // Esperar a que el offset este inicializado antes de cargar datos
+    if (!offsetInitialized) return;
+
+    chartRef.current.setCandleData(windowedCandleData);
+    if (hasVolume) {
+      chartRef.current.setVolumeData(windowedVolumeData);
+    }
+
+    // Solo hacer fitContent en la carga inicial
+    if (!dataLoadedRef.current) {
       chartRef.current.fitContent();
       dataLoadedRef.current = true;
     }
-  }, [candleData, volumeData, hasVolume]);
-
-  // Actualizar datos sin resetear vista
-  useEffect(() => {
-    if (chartRef.current && candleData.length > 0 && dataLoadedRef.current) {
-      chartRef.current.setCandleData(candleData);
-      if (hasVolume) {
-        chartRef.current.setVolumeData(volumeData);
-      }
-    }
-  }, [candleData, volumeData, hasVolume]);
+  }, [windowedCandleData, windowedVolumeData, hasVolume, offsetInitialized]);
 
   // Actualizar overlays (EMA, SMA, Bollinger Bands)
   useEffect(() => {
@@ -161,7 +715,7 @@ export function TradingChart({
       .filter((line) => line.type === 'horizontal')
       .forEach((line) => {
         // Resaltar línea seleccionada
-        const isSelected = selectedId === line.id;
+        const isSelected = selectedIds.includes(line.id);
         const lineWidth = isSelected ? Math.min(line.lineWidth + 1, 4) : line.lineWidth;
         const color = isSelected ? '#00E5FF' : line.color;
 
@@ -174,7 +728,7 @@ export function TradingChart({
           line.label
         );
       });
-  }, [annotations.lines, selectedId]);
+  }, [annotations.lines, selectedIds]);
 
   // Sincronizar marcadores - deshabilitado temporalmente (API v5 incompatible)
   // TODO: Implementar marcadores con overlay HTML o plugin
@@ -184,57 +738,439 @@ export function TradingChart({
   //   chartRef.current.setMarkers(markers);
   // }, [annotations.markers]);
 
-  // Track de IDs de líneas de tendencia para limpiar cuando se eliminen
-  const trendLineIdsRef = useRef<Set<string>>(new Set());
+  // Estado para líneas de tendencia en coordenadas de pantalla (para SVG overlay)
+  const [trendLinePositions, setTrendLinePositions] = useState<
+    Array<{
+      id: string;
+      x1: number;
+      y1: number;
+      x2: number;
+      y2: number;
+      color: string;
+      lineWidth: number;
+      isSelected: boolean;
+    }>
+  >([]);
 
-  // Sincronizar líneas de tendencia (diagonales) usando LineSeries
+  // Función helper para extender una línea hasta los bordes del chart
+  const extendLineToEdges = useCallback((
+    px1: number, py1: number, px2: number, py2: number, chartWidth: number, chartHeight: number
+  ) => {
+    const dx = px2 - px1;
+    const dy = py2 - py1;
+
+    let extX1 = px1, extY1 = py1, extX2 = px2, extY2 = py2;
+
+    if (Math.abs(dx) > 0.001) {
+      const slope = dy / dx;
+      extX1 = 0;
+      extY1 = py1 + slope * (0 - px1);
+      extX2 = chartWidth;
+      extY2 = py1 + slope * (chartWidth - px1);
+    } else {
+      extY1 = 0;
+      extY2 = chartHeight;
+    }
+
+    return { extX1, extY1, extX2, extY2 };
+  }, []);
+
+  // Calcular posiciones de líneas de tendencia y extenderlas hasta los bordes
   useEffect(() => {
-    if (!chartRef.current) return;
+    if (!chartRef.current) {
+      setTrendLinePositions([]);
+      return;
+    }
 
     const lines = annotations.lines || [];
-    const currentIds = new Set<string>();
+    // Filtrar lineas diagonales que estan en la ventana visible
+    const diagonalLines = lines.filter((line) => {
+      if (line.type !== 'diagonal' || !line.endPoint) return false;
+      // Usar isInWindow para filtrar por ventana visible
+      const startTime = line.startPoint.time as number;
+      const endTime = line.endPoint.time as number;
+      return isInWindow(Math.min(startTime, endTime), Math.max(startTime, endTime));
+    });
+    const chartDimensions = chartRef.current.getChartDimensions();
 
-    lines
-      .filter((line) => line.type === 'diagonal' && line.endPoint)
-      .forEach((line) => {
-        currentIds.add(line.id);
+    if (!chartDimensions) {
+      setTrendLinePositions([]);
+      return;
+    }
 
-        // Asegurar que los puntos estén en orden cronológico
-        const start = line.startPoint;
-        const end = line.endPoint!;
-        const t1 = start.time as number;
-        const t2 = end.time as number;
+    const positions = diagonalLines
+      .map((line) => {
+        if (!line.endPoint) return null;
 
-        // No dibujar si es el mismo timestamp
-        if (t1 === t2) return;
+        let px1: number, py1: number, px2: number, py2: number;
 
-        const lineData = t1 < t2
-          ? [
-              { time: start.time, value: start.price },
-              { time: end.time, value: end.price },
-            ]
-          : [
-              { time: end.time, value: end.price },
-              { time: start.time, value: start.price },
-            ];
+        // Durante el drag de una línea diagonal, usar crosshairDataRef para el punto que se está moviendo
+        const isDraggingThisLine = dragState.isDragging && dragState.draggedId === line.id;
+        const currentCrosshair = crosshairDataRef.current;
 
-        // Resaltar línea seleccionada
-        const isSelected = selectedId === line.id;
-        const lineWidth = isSelected ? Math.min(line.lineWidth + 1, 4) : line.lineWidth;
-        const color = isSelected ? '#00E5FF' : line.color;
+        if (isDraggingThisLine && currentCrosshair) {
+          const crossX = chartRef.current?.timeToCoordinate(currentCrosshair.time);
+          const crossY = chartRef.current?.priceToCoordinate(currentCrosshair.price);
 
-        chartRef.current?.setLineData(`trend-${line.id}`, lineData, color, lineWidth);
-      });
+          if (crossX !== null && crossX !== undefined && crossY !== null && crossY !== undefined) {
+            if (dragState.dragType === 'diagonal-start') {
+              px1 = crossX;
+              py1 = crossY;
+              const x2 = chartRef.current?.timeToCoordinate(line.endPoint.time);
+              const y2 = chartRef.current?.priceToCoordinate(line.endPoint.price);
+              if (x2 === null || x2 === undefined || y2 === null || y2 === undefined) return null;
+              px2 = x2;
+              py2 = y2;
+            } else if (dragState.dragType === 'diagonal-end') {
+              const x1 = chartRef.current?.timeToCoordinate(line.startPoint.time);
+              const y1 = chartRef.current?.priceToCoordinate(line.startPoint.price);
+              if (x1 === null || x1 === undefined || y1 === null || y1 === undefined) return null;
+              px1 = x1;
+              py1 = y1;
+              px2 = crossX;
+              py2 = crossY;
+            } else if (dragState.dragType === 'diagonal-body' && dragState.startToEndDelta) {
+              px1 = crossX;
+              py1 = crossY;
+              // Calcular el segundo punto basado en el delta
+              const newEndTime = (currentCrosshair.time as number) + dragState.startToEndDelta.timeDelta;
+              const newEndPrice = currentCrosshair.price + dragState.startToEndDelta.priceDelta;
+              const x2 = chartRef.current?.timeToCoordinate(newEndTime as Time);
+              const y2 = chartRef.current?.priceToCoordinate(newEndPrice);
+              if (x2 === null || x2 === undefined || y2 === null || y2 === undefined) {
+                // Si el segundo punto está fuera de vista, calcular aproximadamente
+                px2 = crossX + (dragState.startToEndDelta.timeDelta > 0 ? 100 : -100);
+                py2 = crossY + (chartDimensions.height * dragState.startToEndDelta.priceDelta / 10000);
+              } else {
+                px2 = x2;
+                py2 = y2;
+              }
+            } else {
+              return null;
+            }
+          } else {
+            return null;
+          }
+        } else {
+          // No está siendo arrastrada, usar coordenadas normales
+          const x1 = chartRef.current?.timeToCoordinate(line.startPoint.time);
+          const y1 = chartRef.current?.priceToCoordinate(line.startPoint.price);
+          const x2 = chartRef.current?.timeToCoordinate(line.endPoint.time);
+          const y2 = chartRef.current?.priceToCoordinate(line.endPoint.price);
 
-    // Eliminar líneas que ya no existen
-    trendLineIdsRef.current.forEach((id) => {
-      if (!currentIds.has(id)) {
-        chartRef.current?.removeLine(`trend-${id}`);
-      }
+          if (x1 === null || x1 === undefined || y1 === null || y1 === undefined ||
+              x2 === null || x2 === undefined || y2 === null || y2 === undefined) return null;
+
+          px1 = x1;
+          py1 = y1;
+          px2 = x2;
+          py2 = y2;
+        }
+
+        const isSelected = selectedIds.includes(line.id);
+        const isTradeLine = line.id.startsWith('trade-');
+
+        // Las líneas de trades NO se extienden, solo conectan entrada-salida
+        let finalX1 = px1, finalY1 = py1, finalX2 = px2, finalY2 = py2;
+        if (!isTradeLine) {
+          const { extX1, extY1, extX2, extY2 } = extendLineToEdges(
+            px1, py1, px2, py2, chartDimensions.width, chartDimensions.height
+          );
+          finalX1 = extX1;
+          finalY1 = extY1;
+          finalX2 = extX2;
+          finalY2 = extY2;
+        }
+
+        return {
+          id: line.id,
+          x1: finalX1,
+          y1: finalY1,
+          x2: finalX2,
+          y2: finalY2,
+          color: isSelected ? '#00E5FF' : line.color,
+          lineWidth: isSelected ? Math.min(line.lineWidth + 1, 4) : line.lineWidth,
+          isSelected,
+        };
+      })
+      .filter((pos): pos is NonNullable<typeof pos> => pos !== null);
+
+    setTrendLinePositions(positions);
+    // crosshairData accedido via ref para evitar re-renders excesivos en cada movimiento del mouse
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [annotations.lines, selectedIds, visibleLogicalRange, dragState, extendLineToEdges, isInWindow]);
+
+  // Estado para posiciones de líneas verticales (calculadas en coordenadas de pantalla)
+  const [verticalLinePositions, setVerticalLinePositions] = useState<
+    Array<{ id: string; x: number; color: string; lineWidth: number; lineStyle: string; isSelected: boolean }>
+  >([]);
+
+  // Calcular posiciones de líneas verticales
+  useEffect(() => {
+    if (!chartRef.current) {
+      setVerticalLinePositions([]);
+      return;
+    }
+
+    const lines = annotations.lines || [];
+    // Filtrar lineas verticales en la ventana visible
+    const verticalLines = lines.filter((line) => {
+      if (line.type !== 'vertical') return false;
+      return isInWindow(line.startPoint.time as number);
     });
 
-    trendLineIdsRef.current = currentIds;
-  }, [annotations.lines, selectedId]);
+    const positions = verticalLines
+      .map((line) => {
+        const x = chartRef.current?.timeToCoordinate(line.startPoint.time);
+        if (x === null || x === undefined) return null;
+
+        const isSelected = selectedIds.includes(line.id);
+        return {
+          id: line.id,
+          x,
+          color: isSelected ? '#00E5FF' : line.color,
+          lineWidth: isSelected ? Math.min(line.lineWidth + 1, 4) : line.lineWidth,
+          lineStyle: line.lineStyle,
+          isSelected,
+        };
+      })
+      .filter((pos): pos is NonNullable<typeof pos> => pos !== null);
+
+    setVerticalLinePositions(positions);
+  }, [annotations.lines, selectedIds, visibleLogicalRange, isInWindow]); // Recalcular cuando cambie el rango visible
+
+  // Estado para posiciones de líneas horizontales (calculadas en coordenadas de pantalla)
+  const [horizontalLinePositions, setHorizontalLinePositions] = useState<
+    Array<{ id: string; y: number; price: number; color: string; lineWidth: number; lineStyle: string; isSelected: boolean }>
+  >([]);
+
+  // Calcular posiciones de líneas horizontales
+  useEffect(() => {
+    if (!chartRef.current) {
+      setHorizontalLinePositions([]);
+      return;
+    }
+
+    const lines = annotations.lines || [];
+    const horizontalLines = lines.filter((line) => line.type === 'horizontal');
+
+    const positions = horizontalLines
+      .map((line) => {
+        const y = chartRef.current?.priceToCoordinate(line.startPoint.price);
+        if (y === null || y === undefined) return null;
+
+        const isSelected = selectedIds.includes(line.id);
+        return {
+          id: line.id,
+          y,
+          price: line.startPoint.price,
+          color: isSelected ? '#00E5FF' : line.color,
+          lineWidth: isSelected ? Math.min(line.lineWidth + 1, 4) : line.lineWidth,
+          lineStyle: line.lineStyle,
+          isSelected,
+        };
+      })
+      .filter((pos): pos is NonNullable<typeof pos> => pos !== null);
+
+    setHorizontalLinePositions(positions);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [annotations.lines, selectedIds, visibleLogicalRange]); // Recalcular cuando cambie el rango o escala
+
+  // Estado para posiciones de rectángulos (calculadas en coordenadas de pantalla)
+  const [rectanglePositions, setRectanglePositions] = useState<
+    Array<{
+      id: string;
+      x: number;
+      y: number;
+      width: number;
+      height: number;
+      color: string;
+      fillColor: string;
+      lineWidth: number;
+      isSelected: boolean;
+    }>
+  >([]);
+
+  // Estado para preview de rectángulo mientras se crea
+  const [rectanglePreview, setRectanglePreview] = useState<{
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+  } | null>(null);
+
+  // Calcular posiciones de rectángulos
+  useEffect(() => {
+    if (!chartRef.current) {
+      setRectanglePositions([]);
+      return;
+    }
+
+    // Filtrar rectangulos en la ventana visible
+    const rectangles = (annotations.rectangles || []).filter((rect) => {
+      const startTime = rect.startPoint.time as number;
+      const endTime = rect.endPoint.time as number;
+      return isInWindow(Math.min(startTime, endTime), Math.max(startTime, endTime));
+    });
+
+    const positions = rectangles
+      .map((rect) => {
+        const x1 = chartRef.current?.timeToCoordinate(rect.startPoint.time);
+        const y1 = chartRef.current?.priceToCoordinate(rect.startPoint.price);
+        const x2 = chartRef.current?.timeToCoordinate(rect.endPoint.time);
+        const y2 = chartRef.current?.priceToCoordinate(rect.endPoint.price);
+
+        if (x1 === null || x1 === undefined || y1 === null || y1 === undefined ||
+            x2 === null || x2 === undefined || y2 === null || y2 === undefined) return null;
+
+        const isSelected = selectedIds.includes(rect.id);
+        const minX = Math.min(x1, x2);
+        const minY = Math.min(y1, y2);
+        const width = Math.abs(x2 - x1);
+        const height = Math.abs(y2 - y1);
+
+        return {
+          id: rect.id,
+          x: minX,
+          y: minY,
+          width,
+          height,
+          color: isSelected ? '#00E5FF' : rect.color,
+          fillColor: isSelected ? 'rgba(0, 229, 255, 0.1)' : rect.fillColor,
+          lineWidth: isSelected ? Math.min(rect.lineWidth + 1, 4) : rect.lineWidth,
+          isSelected,
+        };
+      })
+      .filter((pos): pos is NonNullable<typeof pos> => pos !== null);
+
+    setRectanglePositions(positions);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [annotations.rectangles, selectedIds, visibleLogicalRange, isInWindow]);
+
+  // Calcular preview de rectángulo mientras se crea
+  useEffect(() => {
+    const currentCrosshair = crosshairDataRef.current;
+    if (!chartRef.current || activeTool !== 'rectangle' || !pendingPoint || !currentCrosshair) {
+      setRectanglePreview(null);
+      return;
+    }
+
+    const x1 = chartRef.current.timeToCoordinate(pendingPoint.time);
+    const y1 = chartRef.current.priceToCoordinate(pendingPoint.price);
+    const x2 = chartRef.current.timeToCoordinate(currentCrosshair.time);
+    const y2 = chartRef.current.priceToCoordinate(currentCrosshair.price);
+
+    if (x1 === null || y1 === null || x2 === null || y2 === null) {
+      setRectanglePreview(null);
+      return;
+    }
+
+    const minX = Math.min(x1, x2);
+    const minY = Math.min(y1, y2);
+    const width = Math.abs(x2 - x1);
+    const height = Math.abs(y2 - y1);
+
+    setRectanglePreview({ x: minX, y: minY, width, height });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTool, pendingPoint]);
+
+  // Estado para handles de líneas diagonales (puntos de arrastre)
+  const [diagonalHandles, setDiagonalHandles] = useState<
+    Array<{
+      lineId: string;
+      startX: number;
+      startY: number;
+      endX: number;
+      endY: number;
+    }> | null
+  >(null);
+
+  // Calcular handles para línea diagonal seleccionada (solo cuando hay 1 seleccionada)
+  useEffect(() => {
+    if (!chartRef.current || activeTool !== 'select' || selectedIds.length !== 1) {
+      setDiagonalHandles(null);
+      return;
+    }
+
+    const lines = annotations.lines || [];
+    const selectedLine = lines.find((l) => l.id === selectedIds[0] && l.type === 'diagonal' && l.endPoint);
+
+    if (!selectedLine || !selectedLine.endPoint) {
+      setDiagonalHandles(null);
+      return;
+    }
+
+    const startX = chartRef.current.timeToCoordinate(selectedLine.startPoint.time);
+    const startY = chartRef.current.priceToCoordinate(selectedLine.startPoint.price);
+    const endX = chartRef.current.timeToCoordinate(selectedLine.endPoint.time);
+    const endY = chartRef.current.priceToCoordinate(selectedLine.endPoint.price);
+
+    if (startX === null || startY === null || endX === null || endY === null) {
+      setDiagonalHandles(null);
+      return;
+    }
+
+    setDiagonalHandles([{
+      lineId: selectedLine.id,
+      startX,
+      startY,
+      endX,
+      endY,
+    }]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [annotations.lines, selectedIds, activeTool, visibleLogicalRange]);
+
+  // Estado para handles de rectángulos (4 esquinas)
+  const [rectangleHandles, setRectangleHandles] = useState<
+    Array<{
+      rectId: string;
+      tlX: number; tlY: number; // top-left
+      trX: number; trY: number; // top-right
+      blX: number; blY: number; // bottom-left
+      brX: number; brY: number; // bottom-right
+    }> | null
+  >(null);
+
+  // Calcular handles para rectángulo seleccionado (solo cuando hay 1 seleccionado)
+  useEffect(() => {
+    if (!chartRef.current || activeTool !== 'select' || selectedIds.length !== 1) {
+      setRectangleHandles(null);
+      return;
+    }
+
+    const rectangles = annotations.rectangles || [];
+    const selectedRect = rectangles.find((r) => r.id === selectedIds[0]);
+
+    if (!selectedRect) {
+      setRectangleHandles(null);
+      return;
+    }
+
+    const x1 = chartRef.current.timeToCoordinate(selectedRect.startPoint.time);
+    const y1 = chartRef.current.priceToCoordinate(selectedRect.startPoint.price);
+    const x2 = chartRef.current.timeToCoordinate(selectedRect.endPoint.time);
+    const y2 = chartRef.current.priceToCoordinate(selectedRect.endPoint.price);
+
+    if (x1 === null || y1 === null || x2 === null || y2 === null) {
+      setRectangleHandles(null);
+      return;
+    }
+
+    // Calcular las 4 esquinas (pueden estar en cualquier orden)
+    const minX = Math.min(x1, x2);
+    const maxX = Math.max(x1, x2);
+    const minY = Math.min(y1, y2);
+    const maxY = Math.max(y1, y2);
+
+    setRectangleHandles([{
+      rectId: selectedRect.id,
+      tlX: minX, tlY: minY, // top-left (visualmente)
+      trX: maxX, trY: minY, // top-right
+      blX: minX, blY: maxY, // bottom-left
+      brX: maxX, brY: maxY, // bottom-right
+    }]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [annotations.rectangles, selectedIds, activeTool, visibleLogicalRange]);
 
   // Generar configuración actual
   const getCurrentConfig = useCallback((): ChartConfig => {
@@ -258,6 +1194,7 @@ export function TradingChart({
   // Handlers
   const handleFileLoad = useCallback(async (file: File) => {
     dataLoadedRef.current = false;
+    setDataOffset(0); // Resetear offset para nuevos datos
     await loadCSV(file);
     const name = file.name.replace('.csv', '').toUpperCase();
     setSymbol(name);
@@ -348,13 +1285,23 @@ export function TradingChart({
     }
   }, [importConfig, setAnnotations]);
 
-  const handleCrosshairMove = useCallback((data: OHLCVCrosshairData | null) => {
-    setCrosshairData(data);
+  const handleVisibleLogicalRangeChange = useCallback((range: LogicalRange) => {
+    setVisibleLogicalRange(range);
+    // Actualizar ventana de datos si el usuario navego cerca del borde
+    updateWindowOffset(range);
+  }, [updateWindowOffset]);
 
-    // Prevenir recursión infinita
+  // Ref para trackear si existe la línea de preview
+  const previewLineExistsRef = useRef(false);
+
+  const handleCrosshairMove = useCallback((data: OHLCVCrosshairData | null) => {
+    // Prevenir recursión infinita - verificar ANTES de cualquier setState
     if (isUpdatingPreviewRef.current) {
       return;
     }
+
+    crosshairDataRef.current = data; // Actualizar ref (no causa re-render)
+    setCrosshairData(data); // Actualizar estado solo para UI
 
     // Preview de línea de tendencia mientras se dibuja
     if (pendingPoint && activeTool === 'diagonal' && data && chartRef.current) {
@@ -378,11 +1325,13 @@ export function TradingChart({
 
       isUpdatingPreviewRef.current = true;
       chartRef.current.setLineData('preview-trend', previewData, '#FFEB3B80', 1);
+      previewLineExistsRef.current = true;
       isUpdatingPreviewRef.current = false;
-    } else if (chartRef.current && !pendingPoint) {
-      // Limpiar preview cuando no hay punto pendiente
+    } else if (chartRef.current && !pendingPoint && previewLineExistsRef.current) {
+      // Limpiar preview solo si existe
       isUpdatingPreviewRef.current = true;
       chartRef.current.removeLine('preview-trend');
+      previewLineExistsRef.current = false;
       isUpdatingPreviewRef.current = false;
     }
   }, [pendingPoint, activeTool]);
@@ -395,9 +1344,16 @@ export function TradingChart({
         addLine('horizontal', point);
         break;
 
-      case 'vertical':
-        addLine('vertical', point);
+      case 'vertical': {
+        // Evitar duplicados: verificar si ya existe una línea vertical en este timestamp
+        const existingVertical = annotations.lines.find(
+          (line) => line.type === 'vertical' && line.startPoint.time === time
+        );
+        if (!existingVertical) {
+          addLine('vertical', point);
+        }
         break;
+      }
 
       case 'diagonal':
       case 'rectangle':
@@ -435,12 +1391,69 @@ export function TradingChart({
         }
         break;
 
-      case 'select':
-        // Selection mode - could detect if click is near an annotation
-        selectAnnotation(null);
+      case 'select': {
+        // Detectar si el click está cerca de una línea diagonal
+        if (!chartRef.current) {
+          selectAnnotation(null);
+          break;
+        }
+
+        const clickX = chartRef.current.timeToCoordinate(time);
+        const clickY = chartRef.current.priceToCoordinate(price);
+
+        if (clickX === null || clickY === null) {
+          selectAnnotation(null);
+          break;
+        }
+
+        // Buscar líneas diagonales cercanas al click
+        const diagonalLines = annotations.lines.filter((l) => l.type === 'diagonal' && l.endPoint);
+        let foundLine: string | null = null;
+        const threshold = 15; // píxeles de tolerancia
+
+        for (const line of diagonalLines) {
+          if (!line.endPoint) continue;
+
+          const startX = chartRef.current.timeToCoordinate(line.startPoint.time);
+          const startY = chartRef.current.priceToCoordinate(line.startPoint.price);
+          const endX = chartRef.current.timeToCoordinate(line.endPoint.time);
+          const endY = chartRef.current.priceToCoordinate(line.endPoint.price);
+
+          if (startX === null || startY === null || endX === null || endY === null) continue;
+
+          // Calcular distancia del punto al segmento de línea
+          const dx = endX - startX;
+          const dy = endY - startY;
+          const lengthSq = dx * dx + dy * dy;
+
+          if (lengthSq === 0) {
+            // El segmento es un punto
+            const dist = Math.sqrt((clickX - startX) ** 2 + (clickY - startY) ** 2);
+            if (dist < threshold) {
+              foundLine = line.id;
+              break;
+            }
+          } else {
+            // Proyección del punto sobre la línea
+            let t = ((clickX - startX) * dx + (clickY - startY) * dy) / lengthSq;
+            t = Math.max(0, Math.min(1, t)); // Limitar al segmento
+
+            const projX = startX + t * dx;
+            const projY = startY + t * dy;
+            const dist = Math.sqrt((clickX - projX) ** 2 + (clickY - projY) ** 2);
+
+            if (dist < threshold) {
+              foundLine = line.id;
+              break;
+            }
+          }
+        }
+
+        selectAnnotation(foundLine);
         break;
+      }
     }
-  }, [activeTool, pendingPoint, addLine, addMarker, addRectangle, addText, setPendingPoint, selectAnnotation]);
+  }, [activeTool, pendingPoint, addLine, addMarker, addRectangle, addText, setPendingPoint, selectAnnotation, annotations.lines]);
 
   // Formatear números
   const formatPrice = (price: number) => {
@@ -459,25 +1472,26 @@ export function TradingChart({
   const rsiData = calculatedIndicators.find((ind) => ind.type === 'rsi' && indicators.find((i) => i.id === ind.id)?.visible);
   const macdData = calculatedIndicators.find((ind) => ind.type === 'macd' && indicators.find((i) => i.id === ind.id)?.visible);
 
-  // Obtener anotación seleccionada para el editor
+  // Obtener anotación seleccionada para el editor (primera seleccionada)
   const getSelectedAnnotation = useCallback((): LineAnnotation | MarkerAnnotation | TextAnnotation | null => {
-    if (!selectedId) return null;
+    if (selectedIds.length === 0) return null;
 
+    const firstSelectedId = selectedIds[0];
     const lines = annotations.lines || [];
     const markers = annotations.markers || [];
     const texts = annotations.texts || [];
 
-    const line = lines.find((l) => l.id === selectedId);
+    const line = lines.find((l) => l.id === firstSelectedId);
     if (line) return line;
 
-    const marker = markers.find((m) => m.id === selectedId);
+    const marker = markers.find((m) => m.id === firstSelectedId);
     if (marker) return marker;
 
-    const text = texts.find((t) => t.id === selectedId);
+    const text = texts.find((t) => t.id === firstSelectedId);
     if (text) return text;
 
     return null;
-  }, [selectedId, annotations]);
+  }, [selectedIds, annotations]);
 
   const handleAnnotationUpdate = useCallback((id: string, updates: Partial<LineAnnotation | MarkerAnnotation | TextAnnotation>) => {
     const lines = annotations.lines || [];
@@ -518,6 +1532,9 @@ export function TradingChart({
         onImportConfig={handleImportConfig}
         theme={theme}
         onThemeChange={setTheme}
+        onToggleTrades={() => setShowTradeOverlay(!showTradeOverlay)}
+        tradesActive={showTradeOverlay}
+        tradesCount={trades.length}
       />
 
       <ActiveIndicatorsList
@@ -534,7 +1551,7 @@ export function TradingChart({
             onToolChange={setActiveTool}
             onClear={clearAnnotations}
             onDeleteSelected={removeSelected}
-            hasSelection={!!selectedId}
+            hasSelection={selectedIds.length > 0}
           />
           {pendingPoint && (
             <div className={styles.pendingHint}>
@@ -543,8 +1560,9 @@ export function TradingChart({
           )}
           <AnnotationsList
             annotations={annotations}
-            selectedId={selectedId}
+            selectedIds={selectedIds}
             onSelect={selectAnnotation}
+            onToggleSelect={toggleSelection}
             onRemove={removeAnnotation}
             onEdit={handleAnnotationEdit}
             onRename={handleAnnotationRename}
@@ -602,8 +1620,324 @@ export function TradingChart({
               theme={themeColors}
               showVolume={hasVolume}
               onCrosshairMove={handleCrosshairMove}
+              onVisibleLogicalRangeChange={handleVisibleLogicalRangeChange}
               onClick={handleChartClick}
             />
+            {/* SVG Overlay para líneas de tendencia - se extienden hasta los bordes */}
+            {trendLinePositions.length > 0 && (
+              <svg className={styles.trendLinesOverlay}>
+                {trendLinePositions.map((line) => {
+                  // Verificar si esta línea es del trade seleccionado
+                  const isSelectedTrade = selectedTradeId !== null &&
+                    selectedTradeId !== undefined &&
+                    line.id.startsWith(`trade-${selectedTradeId}-`);
+
+                  return (
+                    <g key={line.id}>
+                      {/* Glow effect para trade seleccionado */}
+                      {isSelectedTrade && (
+                        <line
+                          x1={line.x1}
+                          y1={line.y1}
+                          x2={line.x2}
+                          y2={line.y2}
+                          stroke="#FFD700"
+                          strokeWidth={line.lineWidth + 6}
+                          strokeOpacity={0.4}
+                          className={styles.trendLine}
+                        />
+                      )}
+                      <line
+                        x1={line.x1}
+                        y1={line.y1}
+                        x2={line.x2}
+                        y2={line.y2}
+                        stroke={isSelectedTrade ? '#FFD700' : line.color}
+                        strokeWidth={isSelectedTrade ? line.lineWidth + 2 : line.lineWidth}
+                        className={styles.trendLine}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (activeTool === 'select') {
+                            if (e.ctrlKey || e.metaKey) {
+                              toggleSelection(line.id);
+                            } else {
+                              selectAnnotation(line.id);
+                            }
+                          }
+                        }}
+                      />
+                    </g>
+                  );
+                })}
+              </svg>
+            )}
+
+            {/* SVG Overlay para rectángulos y preview */}
+            {(rectanglePositions.length > 0 || rectanglePreview) && (
+              <svg className={styles.trendLinesOverlay}>
+                {rectanglePositions.map((rect) => {
+                  // Verificar si este rectángulo es del trade seleccionado
+                  const isSelectedTrade = selectedTradeId !== null &&
+                    selectedTradeId !== undefined &&
+                    rect.id.startsWith(`trade-${selectedTradeId}-`);
+
+                  return (
+                    <g key={rect.id}>
+                      {/* Borde de highlight para trade seleccionado */}
+                      {isSelectedTrade && (
+                        <rect
+                          x={rect.x - 2}
+                          y={rect.y - 2}
+                          width={rect.width + 4}
+                          height={rect.height + 4}
+                          stroke="#FFD700"
+                          strokeWidth={3}
+                          fill="none"
+                          strokeDasharray="8,4"
+                          className={styles.rectangle}
+                        />
+                      )}
+                      <rect
+                        x={rect.x}
+                        y={rect.y}
+                        width={rect.width}
+                        height={rect.height}
+                        stroke={isSelectedTrade ? '#FFD700' : rect.color}
+                        strokeWidth={isSelectedTrade ? 2 : rect.lineWidth}
+                        fill={isSelectedTrade ? 'rgba(255, 215, 0, 0.2)' : rect.fillColor}
+                        className={styles.rectangle}
+                        style={{ pointerEvents: activeTool === 'select' ? 'auto' : 'none' }}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (e.ctrlKey || e.metaKey) {
+                            toggleSelection(rect.id);
+                          } else {
+                            selectAnnotation(rect.id);
+                          }
+                        }}
+                      />
+                    </g>
+                  );
+                })}
+                {/* Preview del rectángulo mientras se crea */}
+                {rectanglePreview && (
+                  <rect
+                    x={rectanglePreview.x}
+                    y={rectanglePreview.y}
+                    width={rectanglePreview.width}
+                    height={rectanglePreview.height}
+                    stroke="#2196F3"
+                    strokeWidth={1}
+                    strokeDasharray="5,5"
+                    fill="rgba(33, 150, 243, 0.15)"
+                    pointerEvents="none"
+                  />
+                )}
+              </svg>
+            )}
+
+            {/* Overlay para líneas horizontales - solo en el chart principal */}
+            {horizontalLinePositions.length > 0 && (
+              <div className={styles.horizontalLinesOverlay}>
+                {horizontalLinePositions.map((line) => (
+                  <div
+                    key={line.id}
+                    className={styles.horizontalLine}
+                    data-dragging={dragState.isDragging && dragState.draggedId === line.id}
+                    style={{
+                      top: `${line.y}px`,
+                    }}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (e.ctrlKey || e.metaKey) {
+                        toggleSelection(line.id);
+                      } else {
+                        selectAnnotation(line.id);
+                      }
+                    }}
+                    onMouseDown={(e) => {
+                      if (activeTool !== 'select') return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      if (!(e.ctrlKey || e.metaKey)) {
+                        selectAnnotation(line.id);
+                      }
+                      setDragState({
+                        isDragging: true,
+                        draggedId: line.id,
+                        dragType: 'horizontal',
+                        initialPoint: crosshairData ? { time: crosshairData.time, price: crosshairData.price } : null,
+                      });
+                    }}
+                  />
+                ))}
+              </div>
+            )}
+
+            {/* Handles para líneas diagonales seleccionadas */}
+            {diagonalHandles && diagonalHandles.map((handle) => {
+              const selectedLine = annotations.lines.find((l) => l.id === handle.lineId);
+              if (!selectedLine || !selectedLine.endPoint) return null;
+
+              return (
+                <div key={handle.lineId} className={styles.diagonalHandlesOverlay}>
+                  {/* Handle del punto de inicio */}
+                  <div
+                    className={styles.diagonalHandle}
+                    style={{
+                      left: `${handle.startX - 6}px`,
+                      top: `${handle.startY - 6}px`,
+                    }}
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setDragState({
+                        isDragging: true,
+                        draggedId: handle.lineId,
+                        dragType: 'diagonal-start',
+                        initialPoint: { time: selectedLine.startPoint.time, price: selectedLine.startPoint.price },
+                      });
+                    }}
+                  />
+                  {/* Handle del punto final */}
+                  <div
+                    className={styles.diagonalHandle}
+                    style={{
+                      left: `${handle.endX - 6}px`,
+                      top: `${handle.endY - 6}px`,
+                    }}
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setDragState({
+                        isDragging: true,
+                        draggedId: handle.lineId,
+                        dragType: 'diagonal-end',
+                        initialPoint: { time: selectedLine.endPoint!.time, price: selectedLine.endPoint!.price },
+                      });
+                    }}
+                  />
+                  {/* Área central para mover todo el cuerpo */}
+                  <div
+                    className={styles.diagonalBody}
+                    style={{
+                      left: `${Math.min(handle.startX, handle.endX)}px`,
+                      top: `${Math.min(handle.startY, handle.endY)}px`,
+                      width: `${Math.abs(handle.endX - handle.startX)}px`,
+                      height: `${Math.abs(handle.endY - handle.startY)}px`,
+                    }}
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      // Calcular delta entre start y end para mantener la forma
+                      const timeDelta = (selectedLine.endPoint!.time as number) - (selectedLine.startPoint.time as number);
+                      const priceDelta = selectedLine.endPoint!.price - selectedLine.startPoint.price;
+                      setDragState({
+                        isDragging: true,
+                        draggedId: handle.lineId,
+                        dragType: 'diagonal-body',
+                        initialPoint: { time: selectedLine.startPoint.time, price: selectedLine.startPoint.price },
+                        startToEndDelta: { timeDelta, priceDelta },
+                      });
+                    }}
+                  />
+                </div>
+              );
+            })}
+
+            {/* Handles para rectángulos seleccionados */}
+            {rectangleHandles && rectangleHandles.map((handle) => {
+              const selectedRect = annotations.rectangles.find((r) => r.id === handle.rectId);
+              if (!selectedRect) return null;
+
+              return (
+                <div key={handle.rectId} className={styles.diagonalHandlesOverlay}>
+                  {/* Área central para mover todo el rectángulo */}
+                  <div
+                    className={styles.diagonalBody}
+                    style={{
+                      left: `${handle.tlX}px`,
+                      top: `${handle.tlY}px`,
+                      width: `${handle.brX - handle.tlX}px`,
+                      height: `${handle.brY - handle.tlY}px`,
+                    }}
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      const timeDelta = (selectedRect.endPoint.time as number) - (selectedRect.startPoint.time as number);
+                      const priceDelta = selectedRect.endPoint.price - selectedRect.startPoint.price;
+                      setDragState({
+                        isDragging: true,
+                        draggedId: handle.rectId,
+                        dragType: 'rect-body',
+                        initialPoint: { time: selectedRect.startPoint.time, price: selectedRect.startPoint.price },
+                        startToEndDelta: { timeDelta, priceDelta },
+                      });
+                    }}
+                  />
+                  {/* Handle top-left */}
+                  <div
+                    className={styles.diagonalHandle}
+                    style={{ left: `${handle.tlX - 6}px`, top: `${handle.tlY - 6}px` }}
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setDragState({
+                        isDragging: true,
+                        draggedId: handle.rectId,
+                        dragType: 'rect-tl',
+                        initialPoint: { time: selectedRect.startPoint.time, price: selectedRect.startPoint.price },
+                      });
+                    }}
+                  />
+                  {/* Handle top-right */}
+                  <div
+                    className={styles.diagonalHandle}
+                    style={{ left: `${handle.trX - 6}px`, top: `${handle.trY - 6}px` }}
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setDragState({
+                        isDragging: true,
+                        draggedId: handle.rectId,
+                        dragType: 'rect-tr',
+                        initialPoint: { time: selectedRect.endPoint.time, price: selectedRect.startPoint.price },
+                      });
+                    }}
+                  />
+                  {/* Handle bottom-left */}
+                  <div
+                    className={styles.diagonalHandle}
+                    style={{ left: `${handle.blX - 6}px`, top: `${handle.blY - 6}px` }}
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setDragState({
+                        isDragging: true,
+                        draggedId: handle.rectId,
+                        dragType: 'rect-bl',
+                        initialPoint: { time: selectedRect.startPoint.time, price: selectedRect.endPoint.price },
+                      });
+                    }}
+                  />
+                  {/* Handle bottom-right */}
+                  <div
+                    className={styles.diagonalHandle}
+                    style={{ left: `${handle.brX - 6}px`, top: `${handle.brY - 6}px` }}
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setDragState({
+                        isDragging: true,
+                        draggedId: handle.rectId,
+                        dragType: 'rect-br',
+                        initialPoint: { time: selectedRect.endPoint.time, price: selectedRect.endPoint.price },
+                      });
+                    }}
+                  />
+                </div>
+              );
+            })}
           </div>
 
           {rsiData && (
@@ -611,6 +1945,7 @@ export function TradingChart({
               data={rsiData.data as IndicatorResult[]}
               color={rsiData.color}
               theme={themeColors}
+              visibleLogicalRange={visibleLogicalRange}
             />
           )}
 
@@ -618,10 +1953,52 @@ export function TradingChart({
             <MACDPanel
               data={macdData.data as MACDResult[]}
               theme={themeColors}
+              visibleLogicalRange={visibleLogicalRange}
             />
           )}
 
-          {showAnnotationEditor && selectedId && (
+          {/* Overlay para líneas verticales - atraviesa todo el área de gráficos */}
+          {verticalLinePositions.length > 0 && (
+            <div className={styles.verticalLinesOverlay}>
+              {verticalLinePositions.map((line) => (
+                <div
+                  key={line.id}
+                  className={styles.verticalLine}
+                  data-dragging={dragState.isDragging && dragState.draggedId === line.id}
+                  style={{
+                    left: `${line.x}px`,
+                    borderLeftWidth: `${line.lineWidth}px`,
+                    borderLeftColor: line.color || '#FFEB3B',
+                    borderLeftStyle: line.lineStyle === 'dashed' ? 'dashed' : line.lineStyle === 'dotted' ? 'dotted' : 'solid',
+                  }}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (e.ctrlKey || e.metaKey) {
+                      toggleSelection(line.id);
+                    } else {
+                      selectAnnotation(line.id);
+                    }
+                  }}
+                  onMouseDown={(e) => {
+                    if (activeTool !== 'select') return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    if (!(e.ctrlKey || e.metaKey)) {
+                      selectAnnotation(line.id);
+                    }
+                    setDragState({
+                      isDragging: true,
+                      draggedId: line.id,
+                      dragType: 'vertical',
+                      initialPoint: crosshairData ? { time: crosshairData.time, price: crosshairData.price } : null,
+                    });
+                  }}
+                />
+              ))}
+            </div>
+          )}
+
+          {showAnnotationEditor && selectedIds.length > 0 && (
             <AnnotationEditor
               annotation={getSelectedAnnotation()}
               onUpdate={handleAnnotationUpdate}
@@ -641,6 +2018,25 @@ export function TradingChart({
         indicatorType={modalIndicatorType}
         editingIndicator={editingIndicator}
       />
+
+      {/* Trade Overlay - Visualización de trades de Trad-loop */}
+      <TradeOverlay
+        isVisible={showTradeOverlay}
+        trades={trades}
+        stats={tradeStats}
+        performance={performance}
+        displayOptions={tradeDisplayOptions}
+        isLoading={tradesLoading}
+        error={tradesError}
+        strategies={strategies}
+        selectedStrategy={selectedStrategy}
+        apiBaseUrl={apiBaseUrl}
+        onDisplayOptionsChange={setTradeDisplayOptions}
+        onClose={() => setShowTradeOverlay(false)}
+        onFetchTrades={handleFetchTrades}
+        onFetchStrategies={fetchStrategies}
+        onClearTrades={handleClearTrades}
+      />
     </div>
   );
-}
+});

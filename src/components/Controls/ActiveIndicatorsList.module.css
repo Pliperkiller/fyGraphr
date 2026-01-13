@@ -32,6 +32,11 @@
 .label {
   color: var(--text-color, #d1d4dc);
   font-family: monospace;
+  cursor: pointer;
+}
+
+.label:hover {
+  color: var(--accent-color, #2196F3);
 }
 
 .actions {

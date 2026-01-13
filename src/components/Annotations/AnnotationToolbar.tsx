@@ -12,12 +12,10 @@ interface AnnotationToolbarProps {
 const tools: { id: AnnotationTool; label: string; icon: string; disabled?: boolean }[] = [
   { id: 'select', label: 'Seleccionar', icon: '↖' },
   { id: 'horizontal', label: 'Línea Horizontal', icon: '―' },
+  { id: 'vertical', label: 'Línea Vertical', icon: '│' },
   { id: 'diagonal', label: 'Línea de Tendencia (2 clicks)', icon: '╱' },
+  { id: 'rectangle', label: 'Rectángulo (2 clicks)', icon: '▢' },
   { id: 'text', label: 'Texto', icon: 'T' },
-  // Deshabilitados temporalmente - API v5 incompatible
-  // { id: 'vertical', label: 'Línea Vertical', icon: '│', disabled: true },
-  // { id: 'marker', label: 'Marcador', icon: '▲', disabled: true },
-  // { id: 'rectangle', label: 'Rectángulo', icon: '▢', disabled: true },
 ];
 
 export function AnnotationToolbar({
@@ -54,7 +52,7 @@ export function AnnotationToolbar({
         onClick={onClear}
         title="Borrar todas las anotaciones"
       >
-        🗑
+        Limpiar
       </button>
     </div>
   );

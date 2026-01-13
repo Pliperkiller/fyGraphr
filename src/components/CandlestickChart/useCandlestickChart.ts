@@ -10,6 +10,7 @@ import {
   type HistogramData,
   type LineData,
   type Time,
+  type Logical,
   type IPriceLine,
   type SeriesMarker,
   ColorType,
@@ -51,11 +52,17 @@ interface ChartState {
   priceLines: Map<string, IPriceLine>;
 }
 
+export interface LogicalRange {
+  from: number;
+  to: number;
+}
+
 interface UseCandlestickChartOptions {
   theme: ThemeColors;
   showVolume?: boolean;
   onCrosshairMove?: (data: OHLCVCrosshairData | null) => void;
   onVisibleRangeChange?: (from: Time, to: Time) => void;
+  onVisibleLogicalRangeChange?: (range: LogicalRange) => void;
   onClick?: (time: Time, price: number) => void;
 }
 
@@ -163,7 +170,14 @@ export function useCandlestickChart(
       const callback = callbacksRef.current.onCrosshairMove;
       if (!callback) return;
 
-      if (!param.point || !param.time) {
+      if (!param.point) {
+        callback(null);
+        return;
+      }
+
+      // Obtener precio exacto en la posición Y del mouse
+      const mousePrice = candlestickSeries.coordinateToPrice(param.point.y);
+      if (mousePrice === null) {
         callback(null);
         return;
       }
@@ -171,10 +185,8 @@ export function useCandlestickChart(
       const ohlcv = param.seriesData.get(candlestickSeries) as CandlestickData | undefined;
       const volume = volumeSeries ? param.seriesData.get(volumeSeries) as HistogramData | undefined : undefined;
 
-      // Obtener precio exacto en la posición Y del mouse
-      const mousePrice = candlestickSeries.coordinateToPrice(param.point.y);
-
-      if (ohlcv && 'close' in ohlcv && mousePrice !== null) {
+      // Si tenemos tiempo directo y datos OHLCV, usar normalmente
+      if (param.time && ohlcv && 'close' in ohlcv) {
         callback({
           time: param.time,
           open: ohlcv.open,
@@ -184,10 +196,45 @@ export function useCandlestickChart(
           volume: volume?.value,
           price: mousePrice,
         });
+        return;
       }
+
+      // Si el mouse está fuera del rango de velas, extrapolar el tiempo
+      const logicalIndex = chart.timeScale().coordinateToLogical(param.point.x);
+      if (logicalIndex === null) {
+        callback(null);
+        return;
+      }
+
+      const data = candlestickSeries.data();
+      if (!data || data.length < 2) {
+        callback(null);
+        return;
+      }
+
+      // Calcular el intervalo de tiempo entre velas
+      const firstTime = data[0].time as number;
+      const lastTime = data[data.length - 1].time as number;
+      const interval = (lastTime - firstTime) / (data.length - 1);
+
+      // Extrapolar el tiempo basado en el índice lógico
+      const extrapolatedTime = (firstTime + logicalIndex * interval) as Time;
+
+      // Devolver datos con tiempo extrapolado (sin OHLCV real)
+      // Usar el último precio conocido como referencia para OHLC
+      const lastCandle = data[data.length - 1] as CandlestickData;
+      callback({
+        time: extrapolatedTime,
+        open: lastCandle.close,
+        high: lastCandle.close,
+        low: lastCandle.close,
+        close: lastCandle.close,
+        volume: undefined,
+        price: mousePrice,
+      });
     });
 
-    // Suscribirse a cambio de rango visible
+    // Suscribirse a cambio de rango visible (time-based)
     chart.timeScale().subscribeVisibleTimeRangeChange((range) => {
       const callback = callbacksRef.current.onVisibleRangeChange;
       if (callback && range) {
@@ -195,15 +242,44 @@ export function useCandlestickChart(
       }
     });
 
+    // Suscribirse a cambio de rango lógico (index-based) - mejor para sincronización
+    chart.timeScale().subscribeVisibleLogicalRangeChange((range) => {
+      const callback = callbacksRef.current.onVisibleLogicalRangeChange;
+      if (callback && range) {
+        callback({ from: range.from, to: range.to });
+      }
+    });
+
     // Click handler para anotaciones
     chart.subscribeClick((param) => {
       const callback = callbacksRef.current.onClick;
-      if (!callback || !param.time || !param.point) return;
+      if (!callback || !param.point) return;
 
       const price = candlestickSeries.coordinateToPrice(param.point.y);
-      if (price !== null) {
+      if (price === null) return;
+
+      // Si tenemos tiempo directo, usarlo
+      if (param.time) {
         callback(param.time, price);
+        return;
       }
+
+      // Si el click está fuera del rango de velas, extrapolar el tiempo
+      // usando el índice lógico y el intervalo entre velas
+      const logicalIndex = chart.timeScale().coordinateToLogical(param.point.x);
+      if (logicalIndex === null) return;
+
+      const data = candlestickSeries.data();
+      if (!data || data.length < 2) return;
+
+      // Calcular el intervalo de tiempo entre velas
+      const firstTime = data[0].time as number;
+      const lastTime = data[data.length - 1].time as number;
+      const interval = (lastTime - firstTime) / (data.length - 1);
+
+      // Extrapolar el tiempo basado en el índice lógico
+      const extrapolatedTime = (firstTime + logicalIndex * interval) as Time;
+      callback(extrapolatedTime, price);
     });
 
     // Resize observer
@@ -441,11 +517,71 @@ export function useCandlestickChart(
     const { chart, candlestickSeries } = chartStateRef.current;
     if (!chart || !candlestickSeries) return null;
 
-    const time = chart.timeScale().coordinateToTime(x);
     const price = candlestickSeries.coordinateToPrice(y);
+    if (price === null) return null;
 
-    if (time === null || price === null) return null;
+    // Intentar obtener tiempo directo
+    let time = chart.timeScale().coordinateToTime(x);
+
+    // Si está fuera del rango, extrapolar el tiempo
+    if (time === null) {
+      const logicalIndex = chart.timeScale().coordinateToLogical(x);
+      if (logicalIndex === null) return null;
+
+      const data = candlestickSeries.data();
+      if (!data || data.length < 2) return null;
+
+      const firstTime = data[0].time as number;
+      const lastTime = data[data.length - 1].time as number;
+      const interval = (lastTime - firstTime) / (data.length - 1);
+      time = (firstTime + logicalIndex * interval) as Time;
+    }
+
     return { time, price };
+  }, []);
+
+  // Convertir tiempo a coordenada X
+  const timeToCoordinate = useCallback((time: Time): number | null => {
+    const { chart, candlestickSeries } = chartStateRef.current;
+    if (!chart || !candlestickSeries) return null;
+
+    // Intentar obtener coordenada directa
+    const coordinate = chart.timeScale().timeToCoordinate(time);
+    if (coordinate !== null) return coordinate;
+
+    // Si el tiempo está fuera del rango, calcular la coordenada basándose en el índice lógico
+    const data = candlestickSeries.data();
+    if (!data || data.length < 2) return null;
+
+    const firstTime = data[0].time as number;
+    const lastTime = data[data.length - 1].time as number;
+    const interval = (lastTime - firstTime) / (data.length - 1);
+    const logicalIndex = ((time as number) - firstTime) / interval;
+
+    return chart.timeScale().logicalToCoordinate(logicalIndex as unknown as Logical);
+  }, []);
+
+  // Obtener el espaciado entre barras (ancho de una vela)
+  const getBarSpacing = useCallback((): number => {
+    const { chart } = chartStateRef.current;
+    if (!chart) return 6; // default
+    return chart.timeScale().options().barSpacing;
+  }, []);
+
+  // Obtener dimensiones del chart
+  const getChartDimensions = useCallback((): { width: number; height: number } | null => {
+    const { chart } = chartStateRef.current;
+    if (!chart) return null;
+    const container = containerRef.current;
+    if (!container) return null;
+    return { width: container.clientWidth, height: container.clientHeight };
+  }, []);
+
+  // Convertir precio a coordenada Y
+  const priceToCoordinate = useCallback((price: number): number | null => {
+    const { candlestickSeries } = chartStateRef.current;
+    if (!candlestickSeries) return null;
+    return candlestickSeries.priceToCoordinate(price);
   }, []);
 
   return {
@@ -460,6 +596,10 @@ export function useCandlestickChart(
     setMarkers,
     clearMarkers,
     coordinatesToPriceAndTime,
+    timeToCoordinate,
+    priceToCoordinate,
+    getBarSpacing,
+    getChartDimensions,
     fitContent,
     setVisibleRange,
     getVisibleRange,

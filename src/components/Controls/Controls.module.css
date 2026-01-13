@@ -44,6 +44,12 @@
   border-color: var(--hover-border, #4a4a5e);
 }
 
+.button.active {
+  background: var(--active-bg, #2196f3);
+  border-color: var(--active-bg, #2196f3);
+  color: #ffffff;
+}
+
 .iconButton {
   width: 32px;
   height: 32px;

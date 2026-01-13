@@ -10,6 +10,11 @@ import {
 import type { ThemeColors, IndicatorResult } from '../../types';
 import styles from './IndicatorPanels.module.css';
 
+interface LogicalRange {
+  from: number;
+  to: number;
+}
+
 interface RSIPanelProps {
   data: IndicatorResult[];
   color?: string;
@@ -17,6 +22,7 @@ interface RSIPanelProps {
   height?: number;
   overbought?: number;
   oversold?: number;
+  visibleLogicalRange?: LogicalRange | null;
 }
 
 export function RSIPanel({
@@ -26,6 +32,7 @@ export function RSIPanel({
   height = 150,
   overbought = 70,
   oversold = 30,
+  visibleLogicalRange,
 }: RSIPanelProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
@@ -115,6 +122,16 @@ export function RSIPanel({
       seriesRef.current.applyOptions({ color });
     }
   }, [color]);
+
+  // Sincronizar rango visible con el gráfico principal (usando logical range)
+  useEffect(() => {
+    if (chartRef.current && visibleLogicalRange) {
+      chartRef.current.timeScale().setVisibleLogicalRange({
+        from: visibleLogicalRange.from,
+        to: visibleLogicalRange.to,
+      });
+    }
+  }, [visibleLogicalRange]);
 
   return (
     <div className={styles.panel}>

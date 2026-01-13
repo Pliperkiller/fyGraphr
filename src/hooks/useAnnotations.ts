@@ -15,7 +15,7 @@ import type {
 interface UseAnnotationsResult {
   annotations: Annotations;
   activeTool: AnnotationTool;
-  selectedId: string | null;
+  selectedIds: string[];
   pendingPoint: { time: Time; price: number } | null;
   setActiveTool: (tool: AnnotationTool) => void;
   addLine: (type: LineType, startPoint: { time: Time; price: number }, endPoint?: { time: Time; price: number }) => string;
@@ -30,7 +30,9 @@ interface UseAnnotationsResult {
   addText: (time: Time, price: number, text: string) => string;
   updateText: (id: string, updates: Partial<TextAnnotation>) => void;
   removeText: (id: string) => void;
-  selectAnnotation: (id: string | null) => void;
+  selectAnnotation: (id: string | null, addToSelection?: boolean) => void;
+  toggleSelection: (id: string) => void;
+  clearSelection: () => void;
   removeSelected: () => void;
   removeAnnotation: (id: string) => void;
   setPendingPoint: (point: { time: Time; price: number } | null) => void;
@@ -67,7 +69,7 @@ export function useAnnotations(initialAnnotations?: Annotations): UseAnnotations
     initialAnnotations || { lines: [], markers: [], rectangles: [], texts: [] }
   );
   const [activeTool, setActiveTool] = useState<AnnotationTool>('select');
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [pendingPoint, setPendingPoint] = useState<{ time: Time; price: number } | null>(null);
 
   const addLine = useCallback(
@@ -109,7 +111,7 @@ export function useAnnotations(initialAnnotations?: Annotations): UseAnnotations
       ...prev,
       lines: prev.lines.filter((line) => line.id !== id),
     }));
-    setSelectedId((current) => (current === id ? null : current));
+    setSelectedIds((current) => current.filter((sid) => sid !== id));
   }, []);
 
   const addText = useCallback((time: Time, price: number, text: string) => {
@@ -142,7 +144,7 @@ export function useAnnotations(initialAnnotations?: Annotations): UseAnnotations
       ...prev,
       texts: prev.texts.filter((t) => t.id !== id),
     }));
-    setSelectedId((current) => (current === id ? null : current));
+    setSelectedIds((current) => current.filter((sid) => sid !== id));
   }, []);
 
   const addMarker = useCallback((time: Time, price: number, shape?: MarkerShape) => {
@@ -175,7 +177,7 @@ export function useAnnotations(initialAnnotations?: Annotations): UseAnnotations
       ...prev,
       markers: prev.markers.filter((m) => m.id !== id),
     }));
-    setSelectedId((current) => (current === id ? null : current));
+    setSelectedIds((current) => current.filter((sid) => sid !== id));
   }, []);
 
   const addRectangle = useCallback(
@@ -210,24 +212,44 @@ export function useAnnotations(initialAnnotations?: Annotations): UseAnnotations
       ...prev,
       rectangles: prev.rectangles.filter((r) => r.id !== id),
     }));
-    setSelectedId((current) => (current === id ? null : current));
+    setSelectedIds((current) => current.filter((sid) => sid !== id));
   }, []);
 
-  const selectAnnotation = useCallback((id: string | null) => {
-    setSelectedId(id);
+  const selectAnnotation = useCallback((id: string | null, addToSelection = false) => {
+    if (id === null) {
+      setSelectedIds([]);
+    } else if (addToSelection) {
+      setSelectedIds((current) =>
+        current.includes(id) ? current : [...current, id]
+      );
+    } else {
+      setSelectedIds([id]);
+    }
+  }, []);
+
+  const toggleSelection = useCallback((id: string) => {
+    setSelectedIds((current) =>
+      current.includes(id)
+        ? current.filter((sid) => sid !== id)
+        : [...current, id]
+    );
+  }, []);
+
+  const clearSelection = useCallback(() => {
+    setSelectedIds([]);
   }, []);
 
   const removeSelected = useCallback(() => {
-    if (!selectedId) return;
+    if (selectedIds.length === 0) return;
 
     setAnnotationsInternal((prev) => ({
-      lines: prev.lines.filter((l) => l.id !== selectedId),
-      markers: prev.markers.filter((m) => m.id !== selectedId),
-      rectangles: prev.rectangles.filter((r) => r.id !== selectedId),
-      texts: prev.texts.filter((t) => t.id !== selectedId),
+      lines: prev.lines.filter((l) => !selectedIds.includes(l.id)),
+      markers: prev.markers.filter((m) => !selectedIds.includes(m.id)),
+      rectangles: prev.rectangles.filter((r) => !selectedIds.includes(r.id)),
+      texts: prev.texts.filter((t) => !selectedIds.includes(t.id)),
     }));
-    setSelectedId(null);
-  }, [selectedId]);
+    setSelectedIds([]);
+  }, [selectedIds]);
 
   const removeAnnotation = useCallback((id: string) => {
     setAnnotationsInternal((prev) => ({
@@ -236,12 +258,12 @@ export function useAnnotations(initialAnnotations?: Annotations): UseAnnotations
       rectangles: prev.rectangles.filter((r) => r.id !== id),
       texts: prev.texts.filter((t) => t.id !== id),
     }));
-    setSelectedId((current) => (current === id ? null : current));
+    setSelectedIds((current) => current.filter((sid) => sid !== id));
   }, []);
 
   const clearAll = useCallback(() => {
     setAnnotationsInternal({ lines: [], markers: [], rectangles: [], texts: [] });
-    setSelectedId(null);
+    setSelectedIds([]);
     setPendingPoint(null);
   }, []);
 
@@ -258,7 +280,7 @@ export function useAnnotations(initialAnnotations?: Annotations): UseAnnotations
   return {
     annotations,
     activeTool,
-    selectedId,
+    selectedIds,
     pendingPoint,
     setActiveTool,
     addLine,
@@ -274,6 +296,8 @@ export function useAnnotations(initialAnnotations?: Annotations): UseAnnotations
     updateText,
     removeText,
     selectAnnotation,
+    toggleSelection,
+    clearSelection,
     removeSelected,
     removeAnnotation,
     setPendingPoint,

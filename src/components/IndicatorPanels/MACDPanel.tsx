@@ -12,12 +12,18 @@ import {
 import type { ThemeColors, MACDResult } from '../../types';
 import styles from './IndicatorPanels.module.css';
 
+interface LogicalRange {
+  from: number;
+  to: number;
+}
+
 interface MACDPanelProps {
   data: MACDResult[];
   theme: ThemeColors;
   height?: number;
   macdColor?: string;
   signalColor?: string;
+  visibleLogicalRange?: LogicalRange | null;
 }
 
 export function MACDPanel({
@@ -26,6 +32,7 @@ export function MACDPanel({
   height = 150,
   macdColor = '#2196F3',
   signalColor = '#FF9800',
+  visibleLogicalRange,
 }: MACDPanelProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
@@ -132,6 +139,16 @@ export function MACDPanel({
       signalSeriesRef.current.applyOptions({ color: signalColor });
     }
   }, [macdColor, signalColor]);
+
+  // Sincronizar rango visible con el gráfico principal (usando logical range)
+  useEffect(() => {
+    if (chartRef.current && visibleLogicalRange) {
+      chartRef.current.timeScale().setVisibleLogicalRange({
+        from: visibleLogicalRange.from,
+        to: visibleLogicalRange.to,
+      });
+    }
+  }, [visibleLogicalRange]);
 
   return (
     <div className={styles.panel}>

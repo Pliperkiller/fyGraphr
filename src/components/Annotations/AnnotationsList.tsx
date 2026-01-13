@@ -1,11 +1,12 @@
 import { useState, useCallback } from 'react';
-import type { Annotations, LineAnnotation, MarkerAnnotation, TextAnnotation } from '../../types';
+import type { Annotations, LineAnnotation, MarkerAnnotation, RectangleAnnotation, TextAnnotation } from '../../types';
 import styles from './AnnotationsList.module.css';
 
 interface AnnotationsListProps {
   annotations: Annotations;
-  selectedId: string | null;
-  onSelect: (id: string) => void;
+  selectedIds: string[];
+  onSelect: (id: string | null, addToSelection?: boolean) => void;
+  onToggleSelect: (id: string) => void;
   onRemove: (id: string) => void;
   onEdit: (id: string) => void;
   onRename: (id: string, newLabel: string) => void;
@@ -24,8 +25,9 @@ function formatPrice(price: number): string {
 
 export function AnnotationsList({
   annotations,
-  selectedId,
+  selectedIds,
   onSelect,
+  onToggleSelect,
   onRemove,
   onEdit,
   onRename,
@@ -35,9 +37,10 @@ export function AnnotationsList({
 
   const lines = annotations.lines || [];
   const markers = annotations.markers || [];
+  const rectangles = annotations.rectangles || [];
   const texts = annotations.texts || [];
 
-  const totalCount = lines.length + markers.length + texts.length;
+  const totalCount = lines.length + markers.length + rectangles.length + texts.length;
 
   const handleDoubleClick = useCallback((id: string) => {
     onEdit(id);
@@ -78,6 +81,10 @@ export function AnnotationsList({
     return text.label || 'Text';
   };
 
+  const getRectangleLabel = (rect: RectangleAnnotation): string => {
+    return rect.label || 'Rectangle';
+  };
+
   if (totalCount === 0) {
     return (
       <div className={styles.empty}>
@@ -93,7 +100,7 @@ export function AnnotationsList({
       </div>
 
       {lines.map((line) => {
-        const isSelected = selectedId === line.id;
+        const isSelected = selectedIds.includes(line.id);
         const isEditing = editingId === line.id;
         const label = getLineLabel(line);
 
@@ -101,7 +108,7 @@ export function AnnotationsList({
           <div
             key={line.id}
             className={`${styles.item} ${isSelected ? styles.selected : ''}`}
-            onClick={() => onSelect(line.id)}
+            onClick={(e) => e.ctrlKey || e.metaKey ? onToggleSelect(line.id) : onSelect(line.id)}
             onDoubleClick={() => handleDoubleClick(line.id)}
           >
             <div
@@ -158,7 +165,7 @@ export function AnnotationsList({
       })}
 
       {markers.map((marker) => {
-        const isSelected = selectedId === marker.id;
+        const isSelected = selectedIds.includes(marker.id);
         const isEditing = editingId === marker.id;
         const label = getMarkerLabel(marker);
 
@@ -166,7 +173,7 @@ export function AnnotationsList({
           <div
             key={marker.id}
             className={`${styles.item} ${isSelected ? styles.selected : ''}`}
-            onClick={() => onSelect(marker.id)}
+            onClick={(e) => e.ctrlKey || e.metaKey ? onToggleSelect(marker.id) : onSelect(marker.id)}
             onDoubleClick={() => handleDoubleClick(marker.id)}
           >
             <div
@@ -212,8 +219,70 @@ export function AnnotationsList({
         );
       })}
 
+      {rectangles.map((rect) => {
+        const isSelected = selectedIds.includes(rect.id);
+        const isEditing = editingId === rect.id;
+        const label = getRectangleLabel(rect);
+
+        return (
+          <div
+            key={rect.id}
+            className={`${styles.item} ${isSelected ? styles.selected : ''}`}
+            onClick={(e) => e.ctrlKey || e.metaKey ? onToggleSelect(rect.id) : onSelect(rect.id)}
+            onDoubleClick={() => handleDoubleClick(rect.id)}
+          >
+            <div
+              className={styles.colorDot}
+              style={{ backgroundColor: rect.color }}
+            />
+            <div className={styles.itemContent}>
+              {isEditing ? (
+                <input
+                  type="text"
+                  className={styles.labelInput}
+                  value={editValue}
+                  onChange={(e) => setEditValue(e.target.value)}
+                  onBlur={() => handleFinishRename(rect.id)}
+                  onKeyDown={(e) => handleKeyDown(rect.id, e)}
+                  autoFocus
+                  onClick={(e) => e.stopPropagation()}
+                />
+              ) : (
+                <span
+                  className={styles.label}
+                  onDoubleClick={(e) => handleStartRename(rect.id, label, e)}
+                  title="Doble click para renombrar"
+                >
+                  {label}
+                </span>
+              )}
+              {isSelected && (
+                <div className={styles.endpoints}>
+                  <span className={styles.endpoint}>
+                    P1: {formatPrice(rect.startPoint.price)}
+                  </span>
+                  <span className={styles.endpoint}>
+                    P2: {formatPrice(rect.endPoint.price)}
+                  </span>
+                </div>
+              )}
+            </div>
+            <button
+              className={styles.removeButton}
+              onClick={(e) => {
+                e.stopPropagation();
+                onRemove(rect.id);
+              }}
+              title="Eliminar"
+            >
+              ×
+            </button>
+          </div>
+        );
+      })}
+
       {texts.map((text) => {
-        const isSelected = selectedId === text.id;
+        const isSelected = selectedIds.includes(text.id);
         const isEditing = editingId === text.id;
         const label = getTextLabel(text);
 
@@ -221,7 +290,7 @@ export function AnnotationsList({
           <div
             key={text.id}
             className={`${styles.item} ${isSelected ? styles.selected : ''}`}
-            onClick={() => onSelect(text.id)}
+            onClick={(e) => e.ctrlKey || e.metaKey ? onToggleSelect(text.id) : onSelect(text.id)}
             onDoubleClick={() => handleDoubleClick(text.id)}
           >
             <div

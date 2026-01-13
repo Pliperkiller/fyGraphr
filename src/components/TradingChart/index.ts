@@ -1,1 +1,1 @@
-export { TradingChart } from './TradingChart';
+export { TradingChart, type TradingChartRef } from './TradingChart';

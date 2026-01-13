@@ -13,6 +13,9 @@ interface ChartToolbarProps {
   onImportConfig: (file: File) => void;
   theme: Theme;
   onThemeChange: (theme: Theme) => void;
+  onToggleTrades?: () => void;
+  tradesActive?: boolean;
+  tradesCount?: number;
 }
 
 const indicators: { type: IndicatorType; label: string }[] = [
@@ -34,6 +37,9 @@ export function ChartToolbar({
   onImportConfig,
   theme,
   onThemeChange,
+  onToggleTrades,
+  tradesActive,
+  tradesCount,
 }: ChartToolbarProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const configInputRef = useRef<HTMLInputElement>(null);
@@ -69,7 +75,7 @@ export function ChartToolbar({
           onClick={() => fileInputRef.current?.click()}
           title="Cargar CSV"
         >
-          📂 Cargar CSV
+          Cargar CSV
         </button>
         {symbol && <span className={styles.symbol}>{symbol}</span>}
       </div>
@@ -102,17 +108,29 @@ export function ChartToolbar({
 
       <div className={styles.section}>
         <button
-          className={styles.iconButton}
+          className={styles.button}
           onClick={() => onThemeChange(theme === 'dark' ? 'light' : 'dark')}
           title="Cambiar tema"
         >
-          {theme === 'dark' ? '☀' : '🌙'}
+          {theme === 'dark' ? 'Claro' : 'Oscuro'}
         </button>
       </div>
 
+      {onToggleTrades && (
+        <div className={styles.section}>
+          <button
+            className={`${styles.button} ${tradesActive ? styles.active : ''}`}
+            onClick={onToggleTrades}
+            title="Ver trades de Trad-loop"
+          >
+            Trades{tradesCount ? ` (${tradesCount})` : ''}
+          </button>
+        </div>
+      )}
+
       <div className={styles.section}>
         <button className={styles.button} onClick={onExportConfig} title="Exportar config">
-          💾
+          Exportar
         </button>
         <input
           ref={configInputRef}
@@ -126,7 +144,7 @@ export function ChartToolbar({
           onClick={() => configInputRef.current?.click()}
           title="Importar config"
         >
-          📥
+          Importar
         </button>
       </div>
     </div>

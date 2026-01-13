@@ -1,0 +1,235 @@
+/**
+ * Hook para ejecutar y monitorear optimizaciones de parametros
+ *
+ * Permite iniciar optimizaciones, monitorear progreso y obtener mejores parametros.
+ */
+
+import { useState, useCallback, useRef, useEffect } from 'react';
+import {
+  startOptimization,
+  getOptimizationStatus,
+  cancelOptimization,
+  listOptimizations,
+  type OptimizationRequest,
+  type OptimizationParameterRange,
+  type JobStatus,
+  type OptimizationResult,
+  type OptimizationResultEntry,
+} from './apiClient';
+
+// Re-export types
+export type { OptimizationRequest, OptimizationParameterRange, OptimizationResult, OptimizationResultEntry };
+
+export type OptimizationMethod = 'grid' | 'random' | 'bayesian' | 'genetic';
+
+export const OPTIMIZATION_METHODS: { value: OptimizationMethod; label: string; description: string }[] = [
+  { value: 'grid', label: 'Grid Search', description: 'Busqueda exhaustiva en todas las combinaciones' },
+  { value: 'random', label: 'Random Search', description: 'Muestreo aleatorio del espacio de parametros' },
+  { value: 'bayesian', label: 'Bayesian', description: 'Optimizacion bayesiana con procesos gaussianos' },
+  { value: 'genetic', label: 'Genetic Algorithm', description: 'Algoritmo evolutivo para buscar optimos' },
+];
+
+export const OBJECTIVE_METRICS: { value: string; label: string }[] = [
+  { value: 'sharpe_ratio', label: 'Sharpe Ratio' },
+  { value: 'total_return', label: 'Retorno Total' },
+  { value: 'profit_factor', label: 'Profit Factor' },
+  { value: 'win_rate', label: 'Win Rate' },
+  { value: 'max_drawdown', label: 'Max Drawdown (minimizar)' },
+];
+
+export interface UseOptimizationOptions {
+  /** Intervalo de polling en ms (default: 2000) */
+  pollingInterval?: number;
+}
+
+export interface UseOptimizationReturn {
+  /** Jobs de optimizacion recientes */
+  jobs: JobStatus[];
+  /** Job actualmente en ejecucion */
+  currentJob: JobStatus | null;
+  /** Resultado de la ultima optimizacion completada */
+  result: OptimizationResult | null;
+  /** Si esta cargando algo */
+  isLoading: boolean;
+  /** Si hay una optimizacion en progreso */
+  isRunning: boolean;
+  /** Error actual */
+  error: string | null;
+  /** Inicia una optimizacion */
+  runOptimization: (request: OptimizationRequest) => Promise<string>;
+  /** Cancela la optimizacion actual */
+  cancel: () => Promise<boolean>;
+  /** Recarga la lista de jobs */
+  refreshJobs: () => Promise<void>;
+  /** Limpia el resultado actual */
+  clearResult: () => void;
+}
+
+export function useOptimization(options: UseOptimizationOptions = {}): UseOptimizationReturn {
+  const { pollingInterval = 2000 } = options;
+
+  const [jobs, setJobs] = useState<JobStatus[]>([]);
+  const [currentJob, setCurrentJob] = useState<JobStatus | null>(null);
+  const [result, setResult] = useState<OptimizationResult | null>(null);
+  const [isLoading, setIsLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const pollingRef = useRef<NodeJS.Timeout | null>(null);
+  const currentJobIdRef = useRef<string | null>(null);
+
+  /**
+   * Recarga la lista de jobs
+   */
+  const refreshJobs = useCallback(async () => {
+    try {
+      const data = await listOptimizations();
+      setJobs(data);
+    } catch (err) {
+      console.error('Error loading optimization jobs:', err);
+    }
+  }, []);
+
+  /**
+   * Detiene el polling
+   */
+  const stopPolling = useCallback(() => {
+    if (pollingRef.current) {
+      clearInterval(pollingRef.current);
+      pollingRef.current = null;
+    }
+  }, []);
+
+  /**
+   * Inicia polling para monitorear un job
+   */
+  const startPolling = useCallback(
+    (jobId: string) => {
+      stopPolling();
+
+      const poll = async () => {
+        try {
+          const status = await getOptimizationStatus(jobId);
+          setCurrentJob(status);
+
+          if (status.status === 'completed') {
+            stopPolling();
+            // Extraer resultado
+            if (status.result?.success && status.result.data) {
+              setResult(status.result.data as unknown as OptimizationResult);
+            }
+            refreshJobs();
+          } else if (status.status === 'failed' || status.status === 'cancelled') {
+            stopPolling();
+            if (status.result?.error) {
+              setError(status.result.error);
+            }
+            refreshJobs();
+          }
+        } catch (err) {
+          console.error('Error polling optimization status:', err);
+          stopPolling();
+          setError(err instanceof Error ? err.message : 'Error polling status');
+        }
+      };
+
+      // Poll inmediatamente y luego en intervalos
+      poll();
+      pollingRef.current = setInterval(poll, pollingInterval);
+    },
+    [pollingInterval, stopPolling, refreshJobs]
+  );
+
+  /**
+   * Inicia una optimizacion
+   */
+  const runOptimization = useCallback(
+    async (request: OptimizationRequest): Promise<string> => {
+      try {
+        setError(null);
+        setResult(null);
+        setIsLoading(true);
+
+        const response = await startOptimization(request);
+        currentJobIdRef.current = response.job_id;
+
+        // Iniciar polling
+        startPolling(response.job_id);
+
+        return response.job_id;
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'Error starting optimization';
+        setError(message);
+        throw err;
+      } finally {
+        setIsLoading(false);
+      }
+    },
+    [startPolling]
+  );
+
+  /**
+   * Cancela la optimizacion actual
+   */
+  const cancel = useCallback(async (): Promise<boolean> => {
+    const jobId = currentJobIdRef.current;
+    if (!jobId) {
+      console.warn('No job to cancel');
+      return false;
+    }
+
+    try {
+      console.log('Cancelling job:', jobId);
+      const result = await cancelOptimization(jobId);
+      console.log('Cancel result:', result);
+
+      // Siempre limpiar el estado despues de intentar cancelar
+      stopPolling();
+      currentJobIdRef.current = null;
+      setCurrentJob(null);
+      setIsLoading(false);
+      refreshJobs();
+
+      return result.cancelled;
+    } catch (err) {
+      console.error('Error cancelling optimization:', err);
+      // Aun asi limpiar el estado para permitir iniciar una nueva
+      stopPolling();
+      currentJobIdRef.current = null;
+      setCurrentJob(null);
+      setIsLoading(false);
+      return false;
+    }
+  }, [stopPolling, refreshJobs]);
+
+  /**
+   * Limpia el resultado actual
+   */
+  const clearResult = useCallback(() => {
+    setResult(null);
+    setCurrentJob(null);
+    setError(null);
+  }, []);
+
+  // Cleanup al desmontar
+  useEffect(() => {
+    return () => {
+      stopPolling();
+    };
+  }, [stopPolling]);
+
+  const isRunning =
+    currentJob?.status === 'running' || currentJob?.status === 'queued';
+
+  return {
+    jobs,
+    currentJob,
+    result,
+    isLoading,
+    isRunning,
+    error,
+    runOptimization,
+    cancel,
+    refreshJobs,
+    clearResult,
+  };
+}

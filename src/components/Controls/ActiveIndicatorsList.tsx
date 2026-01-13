@@ -52,7 +52,11 @@ export function ActiveIndicatorsList({
             className={styles.colorDot}
             style={{ backgroundColor: ind.color }}
           />
-          <span className={styles.label}>
+          <span
+            className={styles.label}
+            onClick={() => onEdit(ind)}
+            title="Click para editar parámetros"
+          >
             {TYPE_LABELS[ind.type]}{formatParams(ind.type, ind.params)}
           </span>
           <div className={styles.actions}>
