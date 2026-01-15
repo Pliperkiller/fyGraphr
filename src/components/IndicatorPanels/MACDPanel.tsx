@@ -7,14 +7,15 @@ import {
   type ISeriesApi,
   type LineData,
   type HistogramData,
+  type Time,
   ColorType,
 } from 'lightweight-charts';
 import type { ThemeColors, MACDResult } from '../../types';
 import styles from './IndicatorPanels.module.css';
 
-interface LogicalRange {
-  from: number;
-  to: number;
+interface TimeRange {
+  from: Time;
+  to: Time;
 }
 
 interface MACDPanelProps {
@@ -23,7 +24,8 @@ interface MACDPanelProps {
   height?: number;
   macdColor?: string;
   signalColor?: string;
-  visibleLogicalRange?: LogicalRange | null;
+  visibleTimeRange?: TimeRange | null;
+  onVisibleTimeRangeChange?: (range: TimeRange | null) => void;
 }
 
 export function MACDPanel({
@@ -32,13 +34,15 @@ export function MACDPanel({
   height = 150,
   macdColor = '#2196F3',
   signalColor = '#FF9800',
-  visibleLogicalRange,
+  visibleTimeRange,
+  onVisibleTimeRangeChange,
 }: MACDPanelProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
   const macdSeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
   const signalSeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
   const histogramSeriesRef = useRef<ISeriesApi<'Histogram'> | null>(null);
+  const isUpdatingRange = useRef(false);
 
   useEffect(() => {
     if (!containerRef.current) return;
@@ -93,6 +97,15 @@ export function MACDPanel({
     signalSeriesRef.current = signalSeries;
     histogramSeriesRef.current = histogramSeries;
 
+    // Suscribirse a cambios de rango visible (basado en TIEMPO, no índices)
+    if (onVisibleTimeRangeChange) {
+      chart.timeScale().subscribeVisibleTimeRangeChange((range) => {
+        if (!isUpdatingRange.current && range) {
+          onVisibleTimeRangeChange({ from: range.from as Time, to: range.to as Time });
+        }
+      });
+    }
+
     const resizeObserver = new ResizeObserver((entries) => {
       const { width } = entries[0].contentRect;
       chart.applyOptions({ width });
@@ -103,7 +116,7 @@ export function MACDPanel({
       resizeObserver.disconnect();
       chart.remove();
     };
-  }, [theme, height]);
+  }, [theme, height, onVisibleTimeRangeChange]);
 
   useEffect(() => {
     if (!data.length) return;
@@ -140,15 +153,20 @@ export function MACDPanel({
     }
   }, [macdColor, signalColor]);
 
-  // Sincronizar rango visible con el gráfico principal (usando logical range)
+  // Sincronizar rango visible con el gráfico principal (usando TIEMPO, no índices)
   useEffect(() => {
-    if (chartRef.current && visibleLogicalRange) {
-      chartRef.current.timeScale().setVisibleLogicalRange({
-        from: visibleLogicalRange.from,
-        to: visibleLogicalRange.to,
+    if (chartRef.current && visibleTimeRange) {
+      isUpdatingRange.current = true;
+      chartRef.current.timeScale().setVisibleRange({
+        from: visibleTimeRange.from,
+        to: visibleTimeRange.to,
       });
+      // Reset flag después de un pequeño delay
+      setTimeout(() => {
+        isUpdatingRange.current = false;
+      }, 50);
     }
-  }, [visibleLogicalRange]);
+  }, [visibleTimeRange]);
 
   return (
     <div className={styles.panel}>

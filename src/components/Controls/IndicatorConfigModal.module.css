@@ -150,3 +150,30 @@
   background: #1976d2;
   border-color: #1976d2;
 }
+
+.hint {
+  font-size: 11px;
+  color: var(--text-muted, #758696);
+  margin-top: 2px;
+}
+
+.select {
+  padding: 10px 12px;
+  background: var(--input-bg, #0d0d1a);
+  border: 1px solid var(--border-color, #3a3a4e);
+  border-radius: 4px;
+  color: var(--text-color, #d1d4dc);
+  font-size: 14px;
+  outline: none;
+  cursor: pointer;
+  transition: border-color 0.2s;
+}
+
+.select:focus {
+  border-color: var(--active-bg, #2196f3);
+}
+
+.select option {
+  background: var(--bg-color, #1a1a2e);
+  color: var(--text-color, #d1d4dc);
+}

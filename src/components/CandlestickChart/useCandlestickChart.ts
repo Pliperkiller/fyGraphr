@@ -44,12 +44,18 @@ export interface OHLCVCrosshairData {
   price: number; // Precio exacto en la posición del mouse
 }
 
+interface OscillatorPane {
+  series: LineSeriesApi[];
+  refLines: LineSeriesApi[];
+}
+
 interface ChartState {
   chart: IChartApi | null;
   candlestickSeries: CandlestickSeriesApi | null;
   volumeSeries: HistogramSeriesApi | null;
   lineSeries: Map<string, LineSeriesApi>;
   priceLines: Map<string, IPriceLine>;
+  oscillators: Map<string, OscillatorPane>;
 }
 
 export interface LogicalRange {
@@ -76,6 +82,7 @@ export function useCandlestickChart(
     volumeSeries: null,
     lineSeries: new Map(),
     priceLines: new Map(),
+    oscillators: new Map(),
   });
   const [isReady, setIsReady] = useState(false);
 
@@ -163,6 +170,7 @@ export function useCandlestickChart(
       volumeSeries,
       lineSeries: new Map(),
       priceLines: new Map(),
+      oscillators: new Map(),
     };
 
     // Suscribirse a crosshair - usar ref para callback
@@ -300,6 +308,7 @@ export function useCandlestickChart(
         volumeSeries: null,
         lineSeries: new Map(),
         priceLines: new Map(),
+        oscillators: new Map(),
       };
       setIsReady(false);
     };
@@ -448,6 +457,16 @@ export function useCandlestickChart(
     chart.timeScale().setVisibleRange({ from, to });
   }, []);
 
+  // Establecer rango visible usando índices lógicos (para sincronización entre charts)
+  const setVisibleLogicalRange = useCallback((range: LogicalRange) => {
+    const { chart } = chartStateRef.current;
+    if (!chart) return;
+    chart.timeScale().setVisibleLogicalRange({
+      from: range.from,
+      to: range.to,
+    });
+  }, []);
+
   // Obtener rango visible
   const getVisibleRange = useCallback(() => {
     const { chart } = chartStateRef.current;
@@ -584,6 +603,255 @@ export function useCandlestickChart(
     return candlestickSeries.priceToCoordinate(price);
   }, []);
 
+  // Actualizar márgenes de escala cuando hay osciladores
+  const updateScaleMargins = useCallback(() => {
+    const { chart, oscillators } = chartStateRef.current;
+    if (!chart) return;
+
+    const oscillatorCount = oscillators.size;
+    if (oscillatorCount === 0) {
+      // Sin osciladores: velas ocupan todo
+      chart.priceScale('right').applyOptions({
+        scaleMargins: { top: 0.02, bottom: 0.02 },
+      });
+      return;
+    }
+
+    // Con osciladores: cada uno ocupa ~18% del chart en la parte inferior
+    const oscillatorHeight = 0.18;
+    const totalOscillatorSpace = oscillatorCount * oscillatorHeight;
+
+    // Velas: dejar espacio en la parte inferior para osciladores
+    chart.priceScale('right').applyOptions({
+      scaleMargins: { top: 0.02, bottom: totalOscillatorSpace + 0.02 },
+    });
+
+    // Posicionar cada oscilador en la parte inferior
+    const oscKeys = Array.from(oscillators.keys());
+    oscKeys.forEach((key, index) => {
+      // El primer oscilador va en la parte más baja
+      const bottomOffset = index * oscillatorHeight;
+      const top = 1 - totalOscillatorSpace + bottomOffset;
+      const bottom = (oscillatorCount - index - 1) * oscillatorHeight;
+
+      chart.priceScale(key).applyOptions({
+        scaleMargins: { top: top + 0.01, bottom: bottom + 0.01 },
+      });
+    });
+  }, []);
+
+  // Establecer datos del RSI (integrado en el mismo chart)
+  const setRSIData = useCallback((
+    data: TimeSeriesData[],
+    color: string,
+    overbought: number = 70,
+    oversold: number = 30,
+    sellThreshold?: number
+  ) => {
+    const { chart, oscillators } = chartStateRef.current;
+    if (!chart || data.length === 0) return;
+
+    const priceScaleId = 'rsi';
+    let pane = oscillators.get(priceScaleId);
+
+    // Crear series si no existen
+    if (!pane) {
+      // Línea de sobrecompra
+      const overboughtLine = chart.addSeries(LineSeries, {
+        color: 'rgba(239, 83, 80, 0.5)',
+        lineWidth: 1,
+        lineStyle: 2,
+        priceLineVisible: false,
+        lastValueVisible: false,
+        priceScaleId,
+      });
+
+      // Línea de sobreventa
+      const oversoldLine = chart.addSeries(LineSeries, {
+        color: 'rgba(38, 166, 154, 0.5)',
+        lineWidth: 1,
+        lineStyle: 2,
+        priceLineVisible: false,
+        lastValueVisible: false,
+        priceScaleId,
+      });
+
+      // Línea de sell threshold
+      const sellThresholdLine = chart.addSeries(LineSeries, {
+        color: 'rgba(255, 152, 0, 0.7)',
+        lineWidth: 1,
+        lineStyle: 3,
+        priceLineVisible: false,
+        lastValueVisible: false,
+        priceScaleId,
+      });
+
+      // Serie RSI principal
+      const rsiSeries = chart.addSeries(LineSeries, {
+        color,
+        lineWidth: 2,
+        priceLineVisible: false,
+        lastValueVisible: true,
+        priceScaleId,
+      });
+
+      pane = {
+        series: [rsiSeries],
+        refLines: [overboughtLine, oversoldLine, sellThresholdLine],
+      };
+      oscillators.set(priceScaleId, pane);
+
+      // Configurar escala del RSI
+      chart.priceScale(priceScaleId).applyOptions({
+        autoScale: true,
+        borderVisible: false,
+      });
+
+      updateScaleMargins();
+    }
+
+    // Actualizar datos
+    const times = data.map(d => d.time);
+    const [rsiSeries] = pane.series;
+    const [overboughtLine, oversoldLine, sellThresholdLine] = pane.refLines;
+
+    rsiSeries.setData(data as LineData[]);
+    rsiSeries.applyOptions({ color });
+
+    overboughtLine.setData(times.map(t => ({ time: t, value: overbought })) as LineData[]);
+    oversoldLine.setData(times.map(t => ({ time: t, value: oversold })) as LineData[]);
+
+    if (sellThreshold && sellThreshold > 0) {
+      sellThresholdLine.setData(times.map(t => ({ time: t, value: sellThreshold })) as LineData[]);
+    } else {
+      sellThresholdLine.setData([]);
+    }
+  }, [updateScaleMargins]);
+
+  // Eliminar RSI del chart
+  const removeRSI = useCallback(() => {
+    const { chart, oscillators } = chartStateRef.current;
+    if (!chart) return;
+
+    const pane = oscillators.get('rsi');
+    if (pane) {
+      pane.series.forEach(s => chart.removeSeries(s));
+      pane.refLines.forEach(s => chart.removeSeries(s));
+      oscillators.delete('rsi');
+      updateScaleMargins();
+    }
+  }, [updateScaleMargins]);
+
+  // Establecer datos de un oscilador generico (Stochastic, Williams %R, etc.)
+  // Soporta multiples lineas de datos (ej: Stochastic K y D)
+  const setOscillatorData = useCallback((
+    id: string,
+    data: Array<{ data: TimeSeriesData[]; color: string; lineWidth?: number }>,
+    options?: {
+      upperLine?: number;
+      lowerLine?: number;
+      upperLineColor?: string;
+      lowerLineColor?: string;
+    }
+  ) => {
+    const { chart, oscillators } = chartStateRef.current;
+    if (!chart || data.length === 0 || data[0].data.length === 0) return;
+
+    const priceScaleId = `osc-${id}`;
+    let pane = oscillators.get(priceScaleId);
+
+    // Crear series si no existen
+    if (!pane) {
+      const refLines: ISeriesApi<'Line'>[] = [];
+
+      // Linea superior (ej: overbought)
+      if (options?.upperLine !== undefined) {
+        const upperRefLine = chart.addSeries(LineSeries, {
+          color: options.upperLineColor || 'rgba(239, 83, 80, 0.5)',
+          lineWidth: 1,
+          lineStyle: 2,
+          priceLineVisible: false,
+          lastValueVisible: false,
+          priceScaleId,
+        });
+        refLines.push(upperRefLine);
+      }
+
+      // Linea inferior (ej: oversold)
+      if (options?.lowerLine !== undefined) {
+        const lowerRefLine = chart.addSeries(LineSeries, {
+          color: options.lowerLineColor || 'rgba(38, 166, 154, 0.5)',
+          lineWidth: 1,
+          lineStyle: 2,
+          priceLineVisible: false,
+          lastValueVisible: false,
+          priceScaleId,
+        });
+        refLines.push(lowerRefLine);
+      }
+
+      // Crear series para cada linea de datos
+      const series: ISeriesApi<'Line'>[] = [];
+      for (let i = 0; i < data.length; i++) {
+        const lineConfig = data[i];
+        const lineSeries = chart.addSeries(LineSeries, {
+          color: lineConfig.color,
+          lineWidth: (lineConfig.lineWidth ?? 2) as 1 | 2 | 3 | 4,
+          priceLineVisible: false,
+          lastValueVisible: i === 0, // Solo la primera linea muestra el ultimo valor
+          priceScaleId,
+        });
+        series.push(lineSeries);
+      }
+
+      pane = {
+        series,
+        refLines,
+      };
+      oscillators.set(priceScaleId, pane);
+
+      // Configurar escala del oscilador
+      chart.priceScale(priceScaleId).applyOptions({
+        autoScale: true,
+        borderVisible: false,
+      });
+
+      updateScaleMargins();
+    }
+
+    // Actualizar datos
+    const times = data[0].data.map(d => d.time);
+
+    // Actualizar cada serie de datos
+    for (let i = 0; i < Math.min(data.length, pane.series.length); i++) {
+      pane.series[i].setData(data[i].data as LineData[]);
+      pane.series[i].applyOptions({ color: data[i].color, lineWidth: (data[i].lineWidth ?? 2) as 1 | 2 | 3 | 4 });
+    }
+
+    // Actualizar lineas de referencia
+    if (pane.refLines.length > 0 && options?.upperLine !== undefined) {
+      pane.refLines[0].setData(times.map(t => ({ time: t, value: options.upperLine! })) as LineData[]);
+    }
+    if (pane.refLines.length > 1 && options?.lowerLine !== undefined) {
+      pane.refLines[1].setData(times.map(t => ({ time: t, value: options.lowerLine! })) as LineData[]);
+    }
+  }, [updateScaleMargins]);
+
+  // Eliminar un oscilador generico del chart
+  const removeOscillator = useCallback((id: string) => {
+    const { chart, oscillators } = chartStateRef.current;
+    if (!chart) return;
+
+    const priceScaleId = `osc-${id}`;
+    const pane = oscillators.get(priceScaleId);
+    if (pane) {
+      pane.series.forEach(s => chart.removeSeries(s));
+      pane.refLines.forEach(s => chart.removeSeries(s));
+      oscillators.delete(priceScaleId);
+      updateScaleMargins();
+    }
+  }, [updateScaleMargins]);
+
   return {
     isReady,
     setCandleData,
@@ -602,9 +870,15 @@ export function useCandlestickChart(
     getChartDimensions,
     fitContent,
     setVisibleRange,
+    setVisibleLogicalRange,
     getVisibleRange,
     zoomIn,
     zoomOut,
     getChartApi,
+    // Osciladores integrados
+    setRSIData,
+    removeRSI,
+    setOscillatorData,
+    removeOscillator,
   };
 }

@@ -15,11 +15,12 @@ export interface BacktestPanelProps {
   startDate: string;
   endDate: string;
   onTradesLoaded?: (trades: BacktestTrade[]) => void;
-  onTradeSelect?: (trade: BacktestTrade | null) => void;
   /** Estrategia preseleccionada (desde optimización) */
   preselectedStrategy?: string;
   /** Parámetros preconfigurados (desde optimización) */
   preselectedParams?: Record<string, number>;
+  /** Callback para restablecer el backtest (limpiar trades y marcas) */
+  onResetBacktest?: () => void;
 }
 
 export function BacktestPanel({
@@ -29,9 +30,9 @@ export function BacktestPanel({
   startDate,
   endDate,
   onTradesLoaded,
-  onTradeSelect,
   preselectedStrategy,
   preselectedParams,
+  onResetBacktest,
 }: BacktestPanelProps) {
   const {
     strategies,
@@ -47,9 +48,9 @@ export function BacktestPanel({
 
   const [selectedStrategy, setSelectedStrategy] = useState<string>('');
   const [initialCapital, setInitialCapital] = useState(10000);
-  const [commission, setCommission] = useState(0.1);
+  const [makerFee, setMakerFee] = useState(0.1);
+  const [takerFee, setTakerFee] = useState(0.1);
   const [parameters, setParameters] = useState<Record<string, number | string | boolean>>({});
-  const [selectedTradeIndex, setSelectedTradeIndex] = useState<number>(-1);
 
   // Obtener estrategia seleccionada
   const strategy = useMemo(
@@ -57,74 +58,48 @@ export function BacktestPanel({
     [strategies, selectedStrategy]
   );
 
-  // Actualizar parametros cuando cambia la estrategia
+  // Actualizar parametros cuando cambia la estrategia (solo si no hay preseleccionados)
   useEffect(() => {
     if (strategy) {
       const defaultParams: Record<string, number | string | boolean> = {};
       for (const param of strategy.parameters) {
         defaultParams[param.name] = param.default;
       }
-      setParameters(defaultParams);
+      // Solo aplicar defaults si NO hay parámetros preseleccionados pendientes
+      // o si la estrategia preseleccionada es diferente
+      if (!preselectedParams || preselectedStrategy !== selectedStrategy) {
+        setParameters(defaultParams);
+      }
     }
-  }, [strategy]);
+  }, [strategy, preselectedParams, preselectedStrategy, selectedStrategy]);
 
   // Aplicar estrategia y parámetros preseleccionados (desde optimización)
   useEffect(() => {
-    if (preselectedStrategy) {
+    if (preselectedStrategy && preselectedStrategy !== selectedStrategy) {
       setSelectedStrategy(preselectedStrategy);
     }
-  }, [preselectedStrategy]);
+  }, [preselectedStrategy, selectedStrategy]);
 
+  // Aplicar parámetros preseleccionados DESPUÉS de que la estrategia esté configurada
   useEffect(() => {
-    if (preselectedParams && Object.keys(preselectedParams).length > 0) {
+    if (preselectedParams && Object.keys(preselectedParams).length > 0 &&
+        preselectedStrategy === selectedStrategy && strategy) {
       setParameters((prev) => ({
         ...prev,
         ...preselectedParams,
       }));
     }
-  }, [preselectedParams]);
+  }, [preselectedParams, preselectedStrategy, selectedStrategy, strategy]);
 
   // Notificar trades cuando hay resultado
   useEffect(() => {
     if (result?.trades && onTradesLoaded) {
       onTradesLoaded(result.trades);
     }
-    // Resetear selección cuando cambian los resultados
-    setSelectedTradeIndex(-1);
   }, [result, onTradesLoaded]);
 
-  // Notificar trade seleccionado
-  useEffect(() => {
-    if (onTradeSelect) {
-      const trade = result?.trades && selectedTradeIndex >= 0
-        ? result.trades[selectedTradeIndex]
-        : null;
-      onTradeSelect(trade);
-    }
-  }, [selectedTradeIndex, result?.trades, onTradeSelect]);
-
-  // Navegación entre trades
+  // Número total de trades para mostrar botón de navegación
   const totalTrades = result?.trades?.length || 0;
-
-  const handlePrevTrade = useCallback(() => {
-    if (totalTrades === 0) return;
-    setSelectedTradeIndex((prev) => {
-      if (prev <= 0) return totalTrades - 1; // Volver al último
-      return prev - 1;
-    });
-  }, [totalTrades]);
-
-  const handleNextTrade = useCallback(() => {
-    if (totalTrades === 0) return;
-    setSelectedTradeIndex((prev) => {
-      if (prev >= totalTrades - 1) return 0; // Volver al primero
-      return prev + 1;
-    });
-  }, [totalTrades]);
-
-  const currentTrade = result?.trades && selectedTradeIndex >= 0
-    ? result.trades[selectedTradeIndex]
-    : null;
 
   const handleParameterChange = useCallback((name: string, value: string) => {
     setParameters((prev) => ({
@@ -145,7 +120,8 @@ export function BacktestPanel({
         start_date: startDate,
         end_date: endDate,
         initial_capital: initialCapital,
-        commission,
+        maker_fee: makerFee,
+        taker_fee: takerFee,
         parameters,
       });
     } catch (err) {
@@ -159,7 +135,8 @@ export function BacktestPanel({
     startDate,
     endDate,
     initialCapital,
-    commission,
+    makerFee,
+    takerFee,
     parameters,
     runBacktest,
   ]);
@@ -172,8 +149,14 @@ export function BacktestPanel({
   const canRun = selectedStrategy && exchange && symbol && startDate && endDate && !isRunning;
 
   // Formatear metricas
-  const formatPercent = (value: number) => `${(value * 100).toFixed(2)}%`;
-  const formatNumber = (value: number) => value.toFixed(2);
+  const formatPercent = (value: number | null | undefined) => {
+    if (value === null || value === undefined || isNaN(value)) return 'N/A';
+    return `${(value * 100).toFixed(2)}%`;
+  };
+  const formatNumber = (value: number | null | undefined) => {
+    if (value === null || value === undefined || isNaN(value)) return 'N/A';
+    return value.toFixed(2);
+  };
 
   return (
     <div>
@@ -246,16 +229,31 @@ export function BacktestPanel({
             />
           </div>
           <div className={styles.parameterGroup}>
-            <label className={styles.parameterLabel}>Comision (%)</label>
+            <label className={styles.parameterLabel}>Maker Fee (%)</label>
             <input
               type="number"
               className={styles.parameterInput}
-              value={commission}
-              onChange={(e) => setCommission(parseFloat(e.target.value))}
+              value={makerFee}
+              onChange={(e) => setMakerFee(parseFloat(e.target.value))}
               min={0}
-              max={10}
+              max={5}
               step={0.01}
               disabled={isRunning}
+              title="Fee para órdenes limit (Stop Loss, Take Profit)"
+            />
+          </div>
+          <div className={styles.parameterGroup}>
+            <label className={styles.parameterLabel}>Taker Fee (%)</label>
+            <input
+              type="number"
+              className={styles.parameterInput}
+              value={takerFee}
+              onChange={(e) => setTakerFee(parseFloat(e.target.value))}
+              min={0}
+              max={5}
+              step={0.01}
+              disabled={isRunning}
+              title="Fee para órdenes market (entradas, salidas por señal)"
             />
           </div>
         </div>
@@ -341,7 +339,7 @@ export function BacktestPanel({
 
             <div className={styles.metric}>
               <div className={styles.metricLabel}>Win Rate</div>
-              <div className={styles.metricValue}>{formatPercent(result.metrics.win_rate / 100)}</div>
+              <div className={styles.metricValue}>{formatPercent(result.metrics.win_rate_pct / 100)}</div>
             </div>
 
             <div className={styles.metric}>
@@ -357,99 +355,72 @@ export function BacktestPanel({
             </div>
           </div>
 
-          {/* Navegación de trades */}
-          {totalTrades > 0 && (
-            <div style={{ marginTop: 16 }}>
-              <div className={styles.sectionTitle}>Navegar Trades</div>
-              <div style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                gap: 12,
-                padding: '12px 0',
-              }}>
-                <button
-                  onClick={handlePrevTrade}
-                  style={{
-                    padding: '8px 16px',
-                    background: 'var(--bg-tertiary, #313244)',
-                    border: 'none',
-                    borderRadius: 6,
-                    color: 'var(--text-primary)',
-                    fontSize: 16,
-                    fontWeight: 600,
-                    cursor: 'pointer',
-                  }}
-                >
-                  ←
-                </button>
+          {/* Comparación vs Buy & Hold */}
+          <div className={styles.benchmarkComparison} style={{
+            marginTop: 16,
+            padding: 12,
+            background: 'var(--bg-tertiary, #1e1e2e)',
+            borderRadius: 8,
+            border: '1px solid var(--border-color, #313244)'
+          }}>
+            <div style={{ fontSize: 11, color: 'var(--text-secondary, #a6adc8)', marginBottom: 8 }}>
+              VS BUY & HOLD
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <div>
+                <div style={{ fontSize: 10, color: 'var(--text-secondary, #a6adc8)' }}>Buy & Hold</div>
                 <div style={{
-                  minWidth: 100,
-                  textAlign: 'center',
-                  fontSize: 13,
-                  color: 'var(--text-primary)',
+                  fontSize: 14,
+                  fontWeight: 600,
+                  color: (result.metrics.buy_hold_return_pct ?? 0) >= 0
+                    ? 'var(--color-success, #a6e3a1)'
+                    : 'var(--color-error, #f38ba8)'
                 }}>
-                  {selectedTradeIndex >= 0 ? (
-                    <span>Trade {selectedTradeIndex + 1} / {totalTrades}</span>
-                  ) : (
-                    <span style={{ color: 'var(--text-muted)' }}>-- / {totalTrades}</span>
-                  )}
+                  {((result.metrics.buy_hold_return_pct ?? 0) >= 0 ? '+' : '')}{(result.metrics.buy_hold_return_pct ?? 0).toFixed(2)}%
                 </div>
-                <button
-                  onClick={handleNextTrade}
-                  style={{
-                    padding: '8px 16px',
-                    background: 'var(--bg-tertiary, #313244)',
-                    border: 'none',
-                    borderRadius: 6,
-                    color: 'var(--text-primary)',
-                    fontSize: 16,
-                    fontWeight: 600,
-                    cursor: 'pointer',
-                  }}
-                >
-                  →
-                </button>
               </div>
-
-              {/* Detalles del trade seleccionado */}
-              {currentTrade && (
+              <div style={{ fontSize: 20, color: 'var(--text-secondary, #a6adc8)' }}>→</div>
+              <div>
+                <div style={{ fontSize: 10, color: 'var(--text-secondary, #a6adc8)' }}>Estrategia</div>
                 <div style={{
-                  padding: 12,
-                  background: 'var(--bg-secondary, #1e1e2e)',
-                  borderRadius: 8,
-                  marginTop: 8,
+                  fontSize: 14,
+                  fontWeight: 600,
+                  color: result.metrics.total_return_pct >= 0
+                    ? 'var(--color-success, #a6e3a1)'
+                    : 'var(--color-error, #f38ba8)'
                 }}>
-                  <div style={{
-                    display: 'flex',
-                    justifyContent: 'space-between',
-                    alignItems: 'center',
-                    marginBottom: 8,
-                  }}>
-                    <span style={{
-                      fontSize: 12,
-                      fontWeight: 600,
-                      color: currentTrade.position_type === 'LONG' ? '#a6e3a1' : '#f38ba8',
-                      textTransform: 'uppercase',
-                    }}>
-                      {currentTrade.position_type}
-                    </span>
-                    <span style={{
-                      fontSize: 16,
-                      fontWeight: 700,
-                      color: currentTrade.pnl >= 0 ? '#a6e3a1' : '#f38ba8',
-                    }}>
-                      {currentTrade.pnl >= 0 ? '+' : ''}{formatNumber(currentTrade.pnl)} ({currentTrade.pnl >= 0 ? '+' : ''}{formatPercent(currentTrade.return_pct / 100)})
-                    </span>
-                  </div>
-                  <div style={{ fontSize: 11, color: 'var(--text-secondary)', lineHeight: 1.6 }}>
-                    <div><strong>Entrada:</strong> {formatNumber(currentTrade.entry_price)} @ {new Date(currentTrade.entry_time).toLocaleString()}</div>
-                    <div><strong>Salida:</strong> {formatNumber(currentTrade.exit_price)} @ {new Date(currentTrade.exit_time).toLocaleString()}</div>
-                    <div><strong>Cantidad:</strong> {currentTrade.quantity}</div>
-                    <div><strong>Razon:</strong> {currentTrade.reason || 'N/A'}</div>
-                  </div>
+                  {(result.metrics.total_return_pct >= 0 ? '+' : '')}{result.metrics.total_return_pct.toFixed(2)}%
                 </div>
-              )}
+              </div>
+              <div style={{ fontSize: 20, color: 'var(--text-secondary, #a6adc8)' }}>=</div>
+              <div>
+                <div style={{ fontSize: 10, color: 'var(--text-secondary, #a6adc8)' }}>Alpha</div>
+                <div style={{
+                  fontSize: 14,
+                  fontWeight: 700,
+                  color: (result.metrics.strategy_vs_hold_pct ?? 0) >= 0
+                    ? 'var(--color-success, #a6e3a1)'
+                    : 'var(--color-error, #f38ba8)'
+                }}>
+                  {((result.metrics.strategy_vs_hold_pct ?? 0) >= 0 ? '+' : '')}{(result.metrics.strategy_vs_hold_pct ?? 0).toFixed(2)}%
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Botón Restablecer */}
+          {totalTrades > 0 && (
+            <div style={{ marginTop: 12 }}>
+              <button
+                className={`${styles.button} ${styles.buttonDanger}`}
+                style={{ width: '100%' }}
+                onClick={() => {
+                  clearResult();
+                  onResetBacktest?.();
+                }}
+              >
+                Restablecer
+              </button>
             </div>
           )}
         </div>

@@ -27,10 +27,14 @@ export interface StrategyControlProps {
   endDate?: Date;
   /** Callback cuando hay trades de backtest para mostrar */
   onBacktestTrades?: (trades: BacktestTrade[]) => void;
-  /** Callback cuando se selecciona un trade para navegacion */
-  onTradeSelect?: (trade: BacktestTrade | null) => void;
+  /** Callback para restablecer el backtest (limpiar trades y marcas) */
+  onResetBacktest?: () => void;
   /** Callback cuando hay trades de paper trading */
   onPaperTradingTrades?: (trades: PaperTradingTrade[]) => void;
+  /** Train/Test split actual (0-100, null = no mostrar) */
+  trainTestSplit?: number | null;
+  /** Callback cuando cambia el train/test split */
+  onTrainTestSplitChange?: (value: number | null) => void;
   /** Clase CSS adicional */
   className?: string;
 }
@@ -42,8 +46,10 @@ export function StrategyControl({
   startDate,
   endDate,
   onBacktestTrades,
-  onTradeSelect,
+  onResetBacktest,
   onPaperTradingTrades,
+  trainTestSplit,
+  onTrainTestSplitChange,
   className,
 }: StrategyControlProps) {
   const [activeTab, setActiveTab] = useState<TabType>('backtest');
@@ -54,7 +60,17 @@ export function StrategyControl({
 
   const handleTabClick = useCallback((tab: TabType) => {
     setActiveTab(tab);
-  }, []);
+    // Mostrar/ocultar overlay de train/test según el tab activo
+    if (onTrainTestSplitChange) {
+      if (tab === 'optimization') {
+        // Mostrar overlay con valor por defecto si no hay valor externo
+        onTrainTestSplitChange(trainTestSplit ?? 70);
+      } else {
+        // Ocultar overlay al salir de optimización
+        onTrainTestSplitChange(null);
+      }
+    }
+  }, [onTrainTestSplitChange, trainTestSplit]);
 
   // Callback para aplicar parámetros optimizados al backtest
   const handleApplyOptimizedParams = useCallback((strategyId: string, params: Record<string, number>) => {
@@ -101,7 +117,7 @@ export function StrategyControl({
             startDate={startDateStr}
             endDate={endDateStr}
             onTradesLoaded={onBacktestTrades}
-            onTradeSelect={onTradeSelect}
+            onResetBacktest={onResetBacktest}
             preselectedStrategy={preselectedStrategy}
             preselectedParams={preselectedParams}
           />
@@ -114,6 +130,8 @@ export function StrategyControl({
             startDate={startDateStr}
             endDate={endDateStr}
             onApplyParams={handleApplyOptimizedParams}
+            trainTestSplit={trainTestSplit}
+            onTrainTestSplitChange={onTrainTestSplitChange}
           />
         </div>
         <div className={`${styles.tabPanel} ${activeTab === 'paper' ? styles.tabPanelActive : ''}`}>

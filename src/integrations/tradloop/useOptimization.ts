@@ -29,12 +29,27 @@ export const OPTIMIZATION_METHODS: { value: OptimizationMethod; label: string; d
   { value: 'genetic', label: 'Genetic Algorithm', description: 'Algoritmo evolutivo para buscar optimos' },
 ];
 
-export const OBJECTIVE_METRICS: { value: string; label: string }[] = [
-  { value: 'sharpe_ratio', label: 'Sharpe Ratio' },
-  { value: 'total_return', label: 'Retorno Total' },
-  { value: 'profit_factor', label: 'Profit Factor' },
-  { value: 'win_rate', label: 'Win Rate' },
-  { value: 'max_drawdown', label: 'Max Drawdown (minimizar)' },
+export const OBJECTIVE_METRICS: { value: string; label: string; description?: string }[] = [
+  // Metricas clasicas
+  { value: 'sharpe_ratio', label: 'Sharpe Ratio', description: 'Retorno ajustado por riesgo' },
+  { value: 'total_return_pct', label: 'Retorno Total', description: 'Retorno porcentual total' },
+  { value: 'profit_factor', label: 'Profit Factor', description: 'Ganancias brutas / Perdidas brutas' },
+  { value: 'win_rate_pct', label: 'Win Rate', description: 'Porcentaje de trades ganadores' },
+  { value: 'max_drawdown_pct', label: 'Max Drawdown (minimizar)', description: 'Caida maxima desde el pico' },
+  { value: 'sortino_ratio', label: 'Sortino Ratio', description: 'Sharpe con solo downside risk' },
+  { value: 'calmar_ratio', label: 'Calmar Ratio', description: 'CAGR / Max Drawdown' },
+  { value: 'omega_ratio', label: 'Omega Ratio', description: 'Ganancias vs perdidas sobre threshold' },
+  { value: 'recovery_factor', label: 'Recovery Factor', description: 'Ganancia neta / Max Drawdown' },
+
+  // Metricas especializadas para Mean Reversion
+  { value: 'adjusted_profit_factor', label: 'Adjusted Profit Factor (MR)', description: 'PF ajustado por frecuencia de trades' },
+  { value: 'expectancy_per_trade', label: 'Expectancy per Trade (MR)', description: 'Ganancia esperada por operacion' },
+  { value: 'omega_ratio_zero', label: 'Omega Ratio th=0 (MR)', description: 'Omega sin threshold, ideal para mean reversion' },
+  { value: 'mean_reversion_score', label: 'Mean Reversion Score', description: 'Score compuesto optimizado para MR' },
+  { value: 'mean_reversion_optimization_target', label: 'MR Optimization Target', description: 'Target combinado con hard filters para MR' },
+
+  // MRQS - Metrica compuesta para Bitcoin Futuros
+  { value: 'mrqs', label: 'MRQS (BTC Futuros)', description: 'Mean Reversion Quality Score - optimizado para crypto futuros 4H' },
 ];
 
 export interface UseOptimizationOptions {

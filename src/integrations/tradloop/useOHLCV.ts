@@ -7,13 +7,23 @@ import type { CandleData, VolumeData } from '../../types/ohlcv';
  * Datos OHLCV convertidos para uso en el chart
  */
 interface OHLCVData {
+  /** Velas para mostrar en el chart (sin warmup) */
   candles: CandleData[];
+  /** Volumen para mostrar en el chart (sin warmup) */
   volume: VolumeData[];
+  /** Todos los datos crudos incluyendo warmup (para cálculo de indicadores) */
   raw: OHLCVCandle[];
+  /** Todos los candles incluyendo warmup (para cálculo de indicadores) */
+  allCandles: CandleData[];
+  /** Todo el volumen incluyendo warmup (para cálculo de indicadores) */
+  allVolume: VolumeData[];
   symbol: string;
   timeframe: string;
   exchange: string;
+  /** Número total de velas (incluyendo warmup) */
   count: number;
+  /** Número de velas de warmup al inicio */
+  warmupCount: number;
 }
 
 /**
@@ -138,14 +148,26 @@ export function useOHLCV(): UseOHLCVReturn {
           end: params.endDate.toISOString(),
         });
 
+        const warmupCount = response.warmup_count || 0;
+        const allCandles = convertToCandleData(response.data);
+        const allVolume = convertToVolumeData(response.data);
+
+        // Datos para mostrar (sin warmup)
+        const displayCandles = allCandles.slice(warmupCount);
+        const displayVolume = allVolume.slice(warmupCount);
+        const displayRaw = response.data.slice(warmupCount);
+
         const ohlcvData: OHLCVData = {
-          candles: convertToCandleData(response.data),
-          volume: convertToVolumeData(response.data),
-          raw: response.data,
+          candles: displayCandles,
+          volume: displayVolume,
+          raw: displayRaw,
+          allCandles: allCandles,
+          allVolume: allVolume,
           symbol: response.symbol,
           timeframe: response.timeframe,
           exchange: response.exchange,
           count: response.count,
+          warmupCount: warmupCount,
         };
 
         setData(ohlcvData);

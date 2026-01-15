@@ -2,8 +2,7 @@ import { useRef, useEffect, useCallback, useState, useMemo, forwardRef, useImper
 import { v4 as uuidv4 } from 'uuid';
 import type { Time } from 'lightweight-charts';
 import { CandlestickChart, type CandlestickChartRef, type OHLCVCrosshairData, type LogicalRange } from '../CandlestickChart';
-import { RSIPanel } from '../IndicatorPanels/RSIPanel';
-import { MACDPanel } from '../IndicatorPanels/MACDPanel';
+import { MACDPanel } from '../IndicatorPanels';
 import { AnnotationToolbar, AnnotationEditor, AnnotationsList } from '../Annotations';
 import { ChartToolbar, IndicatorConfigModal, ActiveIndicatorsList } from '../Controls';
 import { useChartData, useIndicators, useAnnotations, usePersistence } from '../../hooks';
@@ -17,6 +16,15 @@ import type {
   IndicatorResult,
   MACDResult,
   BollingerResult,
+  ADXResult,
+  KeltnerChannelsResult,
+  DonchianChannelsResult,
+  ParabolicSARResult,
+  SupertrendResult,
+  IchimokuResult,
+  PivotPointsResult,
+  StochasticResult,
+  TimeSeriesData,
   OHLCVData,
   LineAnnotation,
   MarkerAnnotation,
@@ -28,10 +36,16 @@ import styles from './TradingChart.module.css';
 // Interfaz para exponer métodos del TradingChart
 export interface TradingChartRef {
   navigateToTime: (timestamp: number) => void;
+  navigateToTrade: (entryTimestamp: number, exitTimestamp: number) => void;
 }
 
 interface TradingChartProps {
+  /** Datos para mostrar en el gráfico (sin warmup) */
   initialData?: OHLCVData[];
+  /** Datos completos incluyendo warmup para cálculo de indicadores */
+  indicatorData?: OHLCVData[];
+  /** Número de velas de warmup al inicio de indicatorData */
+  warmupCount?: number;
   initialConfig?: Partial<ChartConfig>;
   onConfigChange?: (config: ChartConfig) => void;
   className?: string;
@@ -39,19 +53,28 @@ interface TradingChartProps {
   backtestTrades?: BacktestTrade[];
   /** ID del trade seleccionado para resaltar en el grafico */
   selectedTradeId?: number | null;
+  /** Train/Test split para mostrar overlay (0-100, null = no mostrar) */
+  trainTestSplit?: number | null;
 }
 
 export const TradingChart = forwardRef<TradingChartRef, TradingChartProps>(function TradingChart({
   initialData,
+  indicatorData: indicatorDataProp,
+  warmupCount = 0,
   initialConfig,
   onConfigChange,
   className,
   backtestTrades,
   selectedTradeId,
+  trainTestSplit,
 }, ref) {
   const chartRef = useRef<CandlestickChartRef>(null);
   const dataLoadedRef = useRef(false);
   const isUpdatingPreviewRef = useRef(false);
+  // Ref para evitar loops infinitos de sincronización entre charts
+  const isMainChartRangeChangeRef = useRef(false);
+  // Ref para evitar actualizaciones de estado durante la carga de datos
+  const isLoadingDataRef = useRef(false);
 
   const [theme, setTheme] = useState<Theme>(initialConfig?.theme || 'dark');
   const [symbol, setSymbol] = useState(initialConfig?.symbol || '');
@@ -59,6 +82,8 @@ export const TradingChart = forwardRef<TradingChartRef, TradingChartProps>(funct
   const [crosshairData, setCrosshairData] = useState<OHLCVCrosshairData | null>(null);
   const crosshairDataRef = useRef<OHLCVCrosshairData | null>(null); // Ref para evitar re-renders en calculos
   const [visibleLogicalRange, setVisibleLogicalRange] = useState<LogicalRange | null>(null);
+  // Time range para sincronizar con paneles de indicadores (basado en tiempo, no índices)
+  const [visibleTimeRange, setVisibleTimeRange] = useState<{ from: Time; to: Time } | null>(null);
 
   // Estado de drag para anotaciones
   type DragType =
@@ -93,7 +118,22 @@ export const TradingChart = forwardRef<TradingChartRef, TradingChartProps>(funct
   const themeColors: ThemeColors = theme === 'dark' ? DARK_THEME : LIGHT_THEME;
 
   const { data, candleData, volumeData, hasVolume, isLoading, error, loadCSV, setData } = useChartData(themeColors);
-  const calculatedIndicators = useIndicators(data, indicators);
+
+  // Usar datos completos (con warmup) para cálculo de indicadores si están disponibles
+  const indicatorSourceData = indicatorDataProp && indicatorDataProp.length > 0 ? indicatorDataProp : data;
+  const rawCalculatedIndicators = useIndicators(indicatorSourceData, indicators);
+
+  // Si hay warmup, recortar los resultados de indicadores para alinear con los datos de display
+  const calculatedIndicators = useMemo(() => {
+    if (warmupCount === 0 || !indicatorDataProp || indicatorDataProp.length === 0) {
+      return rawCalculatedIndicators;
+    }
+    // Recortar el inicio de cada indicador para quitar las velas de warmup
+    return rawCalculatedIndicators.map((ind) => ({
+      ...ind,
+      data: ind.data.slice(warmupCount),
+    }));
+  }, [rawCalculatedIndicators, warmupCount, indicatorDataProp]);
 
   // Exponer métodos del componente a través del ref
   useImperativeHandle(ref, () => ({
@@ -106,17 +146,39 @@ export const TradingChart = forwardRef<TradingChartRef, TradingChartProps>(funct
       const to = (timestamp + rangeHalf) as Time;
       chartRef.current.setVisibleRange(from, to);
     },
+    navigateToTrade: (entryTimestamp: number, exitTimestamp: number) => {
+      console.log('[TradingChart] navigateToTrade called:', { entryTimestamp, exitTimestamp });
+      if (!chartRef.current) {
+        console.warn('[TradingChart] chartRef.current is null!');
+        return;
+      }
+      // Calcular la duración del trade
+      const duration = exitTimestamp - entryTimestamp;
+      // Rango mínimo visible: 72 horas (18 velas en 4h, 72 en 1h)
+      const MIN_VISIBLE_RANGE = 72 * 3600; // 72 horas en segundos
+      // Calcular rango total necesario (duración + padding 30% cada lado)
+      const idealRange = duration * 1.6; // duración + 30% cada lado
+      // Usar el mayor entre el rango ideal y el mínimo
+      const totalRange = Math.max(idealRange, MIN_VISIBLE_RANGE);
+      // Centrar el trade en el rango visible
+      const center = (entryTimestamp + exitTimestamp) / 2;
+      const from = (center - totalRange / 2) as Time;
+      const to = (center + totalRange / 2) as Time;
+      chartRef.current.setVisibleRange(from, to);
+    },
   }), []);
 
   // ============ VIRTUALIZACION: Windowing de velas ============
   // Constantes de configuracion
-  const WINDOW_SIZE = 2000;  // Total de velas en ventana (aumentado para mejor cobertura)
-  const WINDOW_PADDING = 500; // Velas extra antes/despues del area visible
-  const MIN_DATA_FOR_WINDOWING = 3000; // Minimo de velas para activar windowing
+  const WINDOW_SIZE = 5000;  // Total de velas en ventana (aumentado para mejor cobertura)
+  const WINDOW_PADDING = 1000; // Velas extra antes/despues del area visible
+  const MIN_DATA_FOR_WINDOWING = 20000; // Minimo de velas para activar windowing (browsers modernos manejan bien hasta ~15-20k)
 
   // Estados para windowing
   const [dataOffset, setDataOffset] = useState(0);
+  const prevDataOffsetRef = useRef(0);
   const windowUpdatePendingRef = useRef(false);
+  const pendingRangeRef = useRef<LogicalRange | null>(null);
 
   // Determinar si se debe usar windowing
   const useWindowing = candleData.length > MIN_DATA_FOR_WINDOWING;
@@ -208,6 +270,15 @@ export const TradingChart = forwardRef<TradingChartRef, TradingChartProps>(funct
       const offsetDiff = Math.abs(idealWindowStart - dataOffset);
       if (offsetDiff > 50) {
         windowUpdatePendingRef.current = true;
+
+        // Calcular el nuevo rango visible ANTES de cambiar el offset
+        const visibleCount = range.to - range.from;
+        const newRangeFrom = absoluteFrom - idealWindowStart;
+        const newRangeTo = newRangeFrom + visibleCount;
+
+        // Guardar el nuevo rango para aplicarlo después del cambio de datos
+        pendingRangeRef.current = { from: newRangeFrom, to: newRangeTo };
+
         setDataOffset(idealWindowStart);
 
         // Usar setTimeout para permitir que React actualice el chart
@@ -283,6 +354,11 @@ export const TradingChart = forwardRef<TradingChartRef, TradingChartProps>(funct
     setAnnotations,
   } = useAnnotations(initialConfig?.annotations);
 
+  // Ref para acceder a las anotaciones sin causar re-renders
+  // Declarado aquí para poder usarlo en los useEffects de combinación de trades
+  const annotationsRef = useRef(annotations);
+  annotationsRef.current = annotations;
+
   const { exportConfig, importConfig } = usePersistence({
     symbol,
     timeframe: initialConfig?.timeframe || '1h',
@@ -316,54 +392,68 @@ export const TradingChart = forwardRef<TradingChartRef, TradingChartProps>(funct
   // Combinar anotaciones de trades con anotaciones manuales
   useEffect(() => {
     if (trades.length > 0 && tradeAnnotations.lines.length > 0) {
-      // Filtrar anotaciones que no son de trades y agregar las de trades
+      // Usar annotationsRef para obtener el valor más reciente sin causar dependencias circulares
+      const current = annotationsRef.current;
       setAnnotations({
         lines: [
-          ...annotations.lines.filter((l) => !l.id.startsWith('trade-')),
+          ...current.lines.filter((l) => !l.id.startsWith('trade-')),
           ...tradeAnnotations.lines,
         ],
-        markers: annotations.markers,
+        markers: current.markers,
         rectangles: [
-          ...annotations.rectangles.filter((r) => !r.id.startsWith('trade-')),
+          ...current.rectangles.filter((r) => !r.id.startsWith('trade-')),
           ...tradeAnnotations.rectangles,
         ],
         texts: [
-          ...annotations.texts.filter((t) => !t.id.startsWith('trade-')),
+          ...current.texts.filter((t) => !t.id.startsWith('trade-')),
           ...tradeAnnotations.texts,
         ],
       });
     }
-  }, [tradeAnnotations]);
+  }, [trades.length, tradeAnnotations, setAnnotations]);
 
   // Mostrar trades de backtest automaticamente cuando se reciben
   useEffect(() => {
+    console.log('[TradingChart] backtestTrades received:', backtestTrades?.length || 0);
     if (!backtestTrades || backtestTrades.length === 0) return;
 
     // Convertir BacktestTrade[] a Trade[] y luego a anotaciones
     const convertedTrades = convertBacktestTradesToTrades(backtestTrades);
+    console.log('[TradingChart] convertedTrades:', convertedTrades.length);
     const backtestAnnotations = convertTradesToAnnotations(convertedTrades, {
       showConnectingLines: true,
       showLabels: backtestTrades.length <= 20,
       highlightProfitable: backtestTrades.length <= 30,
     });
+    console.log('[TradingChart] backtestAnnotations:', {
+      lines: backtestAnnotations.lines.length,
+      rectangles: backtestAnnotations.rectangles.length,
+      texts: backtestAnnotations.texts.length,
+    });
 
-    // Filtrar anotaciones existentes que no son de backtest trades y agregar las nuevas
-    setAnnotations({
+    // Usar annotationsRef para obtener el valor más reciente sin causar dependencias circulares
+    const current = annotationsRef.current;
+    const newAnnotations = {
       lines: [
-        ...annotations.lines.filter((l) => !l.id.startsWith('trade-')),
+        ...current.lines.filter((l) => !l.id.startsWith('trade-')),
         ...backtestAnnotations.lines,
       ],
-      markers: annotations.markers,
+      markers: current.markers,
       rectangles: [
-        ...annotations.rectangles.filter((r) => !r.id.startsWith('trade-')),
+        ...current.rectangles.filter((r) => !r.id.startsWith('trade-')),
         ...backtestAnnotations.rectangles,
       ],
       texts: [
-        ...annotations.texts.filter((t) => !t.id.startsWith('trade-')),
+        ...current.texts.filter((t) => !t.id.startsWith('trade-')),
         ...backtestAnnotations.texts,
       ],
+    };
+    console.log('[TradingChart] Setting annotations:', {
+      lines: newAnnotations.lines.length,
+      rectangles: newAnnotations.rectangles.length,
     });
-  }, [backtestTrades]);
+    setAnnotations(newAnnotations);
+  }, [backtestTrades, setAnnotations]);
 
   // Limpiar anotaciones de trades cuando se cierra el panel o se limpian trades
   const handleClearTrades = useCallback(() => {
@@ -558,10 +648,6 @@ export const TradingChart = forwardRef<TradingChartRef, TradingChartProps>(funct
     return () => window.removeEventListener('mousemove', handleMouseMove);
   }, [dragState.isDragging, dragState.draggedId, dragState.dragType, dragState.startToEndDelta, updateRectangle]);
 
-  // Ref para acceder a las líneas sin causar re-renders
-  const annotationsRef = useRef(annotations);
-  annotationsRef.current = annotations;
-
   // Actualizar anotación mientras se arrastra
   useEffect(() => {
     if (!dragState.isDragging || !dragState.draggedId || !crosshairData) return;
@@ -655,24 +741,54 @@ export const TradingChart = forwardRef<TradingChartRef, TradingChartProps>(funct
     // Esperar a que el offset este inicializado antes de cargar datos
     if (!offsetInitialized) return;
 
+    // Marcar que estamos cargando datos para evitar loops de eventos
+    isLoadingDataRef.current = true;
+
+    const offsetChanged = dataOffset !== prevDataOffsetRef.current;
+
     chartRef.current.setCandleData(windowedCandleData);
     if (hasVolume) {
       chartRef.current.setVolumeData(windowedVolumeData);
     }
+
+    // Si hay un rango pendiente (calculado antes del cambio de offset), aplicarlo
+    if (offsetChanged && pendingRangeRef.current && dataLoadedRef.current) {
+      const pendingRange = pendingRangeRef.current;
+
+      // Clamp values to valid range
+      let adjustedFrom = Math.max(0, pendingRange.from);
+      let adjustedTo = Math.min(windowedCandleData.length, pendingRange.to);
+
+      // Ensure we have a valid range
+      if (adjustedTo > adjustedFrom) {
+        chartRef.current.setVisibleLogicalRange({ from: adjustedFrom, to: adjustedTo });
+      }
+
+      // Clear the pending range
+      pendingRangeRef.current = null;
+    }
+
+    // Actualizar el offset anterior
+    prevDataOffsetRef.current = dataOffset;
 
     // Solo hacer fitContent en la carga inicial
     if (!dataLoadedRef.current) {
       chartRef.current.fitContent();
       dataLoadedRef.current = true;
     }
-  }, [windowedCandleData, windowedVolumeData, hasVolume, offsetInitialized]);
 
-  // Actualizar overlays (EMA, SMA, Bollinger Bands)
+    // Desmarcar carga de datos después de un pequeño delay para permitir que los eventos se procesen
+    setTimeout(() => {
+      isLoadingDataRef.current = false;
+    }, 100);
+  }, [windowedCandleData, windowedVolumeData, hasVolume, offsetInitialized, dataOffset]);
+
+  // Actualizar overlays (EMA, SMA, VWMA, VWAP - simple line indicators)
   useEffect(() => {
     if (!chartRef.current) return;
 
     calculatedIndicators
-      .filter((ind) => ind.type === 'ema' || ind.type === 'sma')
+      .filter((ind) => ind.type === 'ema' || ind.type === 'sma' || ind.type === 'vwma' || ind.type === 'vwap')
       .forEach((ind) => {
         const lineData = (ind.data as IndicatorResult[]).map((d) => ({
           time: d.time,
@@ -700,7 +816,298 @@ export const TradingChart = forwardRef<TradingChartRef, TradingChartProps>(funct
         const lowerData = bbData.map((d) => ({ time: d.time, value: d.lower }));
         chartRef.current?.setLineData(`${ind.id}-lower`, lowerData, baseColor, 1);
       });
+
+    // Keltner Channels - draw 3 lines (same pattern as Bollinger)
+    calculatedIndicators
+      .filter((ind) => ind.type === 'keltnerChannels')
+      .forEach((ind) => {
+        const kcData = ind.data as KeltnerChannelsResult[];
+        const baseColor = ind.color;
+
+        const upperData = kcData.map((d) => ({ time: d.time, value: d.upper }));
+        chartRef.current?.setLineData(`${ind.id}-upper`, upperData, baseColor, 1);
+
+        const middleData = kcData.map((d) => ({ time: d.time, value: d.middle }));
+        chartRef.current?.setLineData(`${ind.id}-middle`, middleData, baseColor, 2);
+
+        const lowerData = kcData.map((d) => ({ time: d.time, value: d.lower }));
+        chartRef.current?.setLineData(`${ind.id}-lower`, lowerData, baseColor, 1);
+      });
+
+    // Donchian Channels - draw 3 lines (same pattern as Bollinger)
+    calculatedIndicators
+      .filter((ind) => ind.type === 'donchianChannels')
+      .forEach((ind) => {
+        const dcData = ind.data as DonchianChannelsResult[];
+        const baseColor = ind.color;
+
+        const upperData = dcData.map((d) => ({ time: d.time, value: d.upper }));
+        chartRef.current?.setLineData(`${ind.id}-upper`, upperData, baseColor, 1);
+
+        const middleData = dcData.map((d) => ({ time: d.time, value: d.middle }));
+        chartRef.current?.setLineData(`${ind.id}-middle`, middleData, baseColor, 2);
+
+        const lowerData = dcData.map((d) => ({ time: d.time, value: d.lower }));
+        chartRef.current?.setLineData(`${ind.id}-lower`, lowerData, baseColor, 1);
+      });
+
+    // Parabolic SAR - draw as a single line (color changes are not supported in lightweight-charts line series)
+    calculatedIndicators
+      .filter((ind) => ind.type === 'parabolicSar')
+      .forEach((ind) => {
+        const psarData = ind.data as ParabolicSARResult[];
+        const lineData = psarData.map((d) => ({ time: d.time, value: d.sar }));
+        chartRef.current?.setLineData(ind.id, lineData, ind.color, 1);
+      });
+
+    // Supertrend - draw as a single line
+    calculatedIndicators
+      .filter((ind) => ind.type === 'supertrend')
+      .forEach((ind) => {
+        const stData = ind.data as SupertrendResult[];
+        const lineData = stData.map((d) => ({ time: d.time, value: d.supertrend }));
+        chartRef.current?.setLineData(ind.id, lineData, ind.color, 2);
+      });
+
+    // Ichimoku - draw 5 lines (tenkanSen, kijunSen, senkouSpanA, senkouSpanB, chikouSpan)
+    calculatedIndicators
+      .filter((ind) => ind.type === 'ichimoku')
+      .forEach((ind) => {
+        const ichiData = ind.data as IchimokuResult[];
+
+        // Tenkan-sen (conversion line) - typically blue
+        const tenkanData = ichiData.map((d) => ({ time: d.time, value: d.tenkanSen }));
+        chartRef.current?.setLineData(`${ind.id}-tenkan`, tenkanData, '#2196F3', 1);
+
+        // Kijun-sen (base line) - typically red
+        const kijunData = ichiData.map((d) => ({ time: d.time, value: d.kijunSen }));
+        chartRef.current?.setLineData(`${ind.id}-kijun`, kijunData, '#FF5722', 1);
+
+        // Senkou Span A (leading span A) - typically green
+        const senkouAData = ichiData.map((d) => ({ time: d.time, value: d.senkouSpanA }));
+        chartRef.current?.setLineData(`${ind.id}-senkouA`, senkouAData, '#4CAF50', 1);
+
+        // Senkou Span B (leading span B) - typically red
+        const senkouBData = ichiData.map((d) => ({ time: d.time, value: d.senkouSpanB }));
+        chartRef.current?.setLineData(`${ind.id}-senkouB`, senkouBData, '#f44336', 1);
+
+        // Chikou Span (lagging span) - typically purple
+        const chikouData = ichiData.map((d) => ({ time: d.time, value: d.chikouSpan }));
+        chartRef.current?.setLineData(`${ind.id}-chikou`, chikouData, '#9C27B0', 1);
+      });
+
+    // Pivot Points - draw as horizontal price lines (P, R1, R2, R3, S1, S2, S3)
+    calculatedIndicators
+      .filter((ind) => ind.type === 'pivotPoints')
+      .forEach((ind) => {
+        const ppData = ind.data as PivotPointsResult[];
+        if (ppData.length === 0) return;
+
+        // Pivot (main) - yellow
+        const pivotData = ppData.map((d) => ({ time: d.time, value: d.pivot }));
+        chartRef.current?.setLineData(`${ind.id}-pivot`, pivotData, '#FFC107', 2);
+
+        // Resistances - red shades
+        const r1Data = ppData.map((d) => ({ time: d.time, value: d.r1 }));
+        chartRef.current?.setLineData(`${ind.id}-r1`, r1Data, '#ef5350', 1);
+
+        const r2Data = ppData.map((d) => ({ time: d.time, value: d.r2 }));
+        chartRef.current?.setLineData(`${ind.id}-r2`, r2Data, '#e53935', 1);
+
+        const r3Data = ppData.map((d) => ({ time: d.time, value: d.r3 }));
+        chartRef.current?.setLineData(`${ind.id}-r3`, r3Data, '#c62828', 1);
+
+        // Supports - green shades
+        const s1Data = ppData.map((d) => ({ time: d.time, value: d.s1 }));
+        chartRef.current?.setLineData(`${ind.id}-s1`, s1Data, '#66bb6a', 1);
+
+        const s2Data = ppData.map((d) => ({ time: d.time, value: d.s2 }));
+        chartRef.current?.setLineData(`${ind.id}-s2`, s2Data, '#43a047', 1);
+
+        const s3Data = ppData.map((d) => ({ time: d.time, value: d.s3 }));
+        chartRef.current?.setLineData(`${ind.id}-s3`, s3Data, '#2e7d32', 1);
+      });
   }, [calculatedIndicators]);
+
+  // Actualizar RSI integrado en el chart (comparte el mismo time scale)
+  useEffect(() => {
+    if (!chartRef.current) return;
+
+    const rsiIndicator = calculatedIndicators.find(
+      (ind) => ind.type === 'rsi' && indicators.find((i) => i.id === ind.id)?.visible
+    );
+
+    if (rsiIndicator) {
+      const rsiConfig = indicators.find((i) => i.id === rsiIndicator.id);
+      const params = rsiConfig?.params || {};
+
+      chartRef.current.setRSIData(
+        rsiIndicator.data as IndicatorResult[],
+        rsiIndicator.color,
+        (params.overbought as number) ?? 70,
+        (params.oversold as number) ?? 30,
+        params.sellThreshold as number | undefined
+      );
+    } else {
+      // Remover RSI si no está visible
+      chartRef.current.removeRSI();
+    }
+  }, [calculatedIndicators, indicators]);
+
+  // Actualizar Stochastic integrado en el chart
+  useEffect(() => {
+    if (!chartRef.current) return;
+
+    const stochIndicator = calculatedIndicators.find(
+      (ind) => ind.type === 'stochastic' && indicators.find((i) => i.id === ind.id)?.visible
+    );
+
+    if (stochIndicator) {
+      const stochData = stochIndicator.data as StochasticResult[];
+      const kLineData = stochData.map(d => ({ time: d.time, value: d.k }));
+      const dLineData = stochData.map(d => ({ time: d.time, value: d.d }));
+
+      chartRef.current.setOscillatorData(
+        stochIndicator.id,
+        [
+          { data: kLineData, color: stochIndicator.color, lineWidth: 2 },
+          { data: dLineData, color: '#FF9800', lineWidth: 1 },
+        ],
+        { upperLine: 80, lowerLine: 20 }
+      );
+    } else {
+      // Buscar y remover cualquier stochastic que ya no esté visible
+      const allStochIds = indicators
+        .filter(i => i.type === 'stochastic' && !i.visible)
+        .map(i => i.id);
+      allStochIds.forEach(id => chartRef.current?.removeOscillator(id));
+    }
+  }, [calculatedIndicators, indicators]);
+
+  // Actualizar Williams %R integrado en el chart
+  useEffect(() => {
+    if (!chartRef.current) return;
+
+    const willrIndicator = calculatedIndicators.find(
+      (ind) => ind.type === 'williamsR' && indicators.find((i) => i.id === ind.id)?.visible
+    );
+
+    if (willrIndicator) {
+      const willrData = willrIndicator.data as TimeSeriesData[];
+      chartRef.current.setOscillatorData(
+        willrIndicator.id,
+        [{ data: willrData, color: willrIndicator.color, lineWidth: 2 }],
+        { upperLine: -20, lowerLine: -80 } // Williams %R va de -100 a 0
+      );
+    } else {
+      // Buscar y remover cualquier williamsR que ya no esté visible
+      const allWillrIds = indicators
+        .filter(i => i.type === 'williamsR' && !i.visible)
+        .map(i => i.id);
+      allWillrIds.forEach(id => chartRef.current?.removeOscillator(id));
+    }
+  }, [calculatedIndicators, indicators]);
+
+  // Actualizar ADX integrado en el chart
+  useEffect(() => {
+    if (!chartRef.current) return;
+
+    const adxIndicator = calculatedIndicators.find(
+      (ind) => ind.type === 'adx' && indicators.find((i) => i.id === ind.id)?.visible
+    );
+
+    if (adxIndicator) {
+      const adxData = adxIndicator.data as ADXResult[];
+      const adxLine = adxData.map(d => ({ time: d.time, value: d.adx }));
+      const plusDiLine = adxData.map(d => ({ time: d.time, value: d.plusDi }));
+      const minusDiLine = adxData.map(d => ({ time: d.time, value: d.minusDi }));
+
+      chartRef.current.setOscillatorData(
+        adxIndicator.id,
+        [
+          { data: adxLine, color: adxIndicator.color, lineWidth: 2 },
+          { data: plusDiLine, color: '#26a69a', lineWidth: 1 },
+          { data: minusDiLine, color: '#ef5350', lineWidth: 1 },
+        ],
+        { upperLine: 25, lowerLine: undefined } // Linea de referencia en 25
+      );
+    } else {
+      // Buscar y remover cualquier ADX que ya no esté visible
+      const allAdxIds = indicators
+        .filter(i => i.type === 'adx' && !i.visible)
+        .map(i => i.id);
+      allAdxIds.forEach(id => chartRef.current?.removeOscillator(id));
+    }
+  }, [calculatedIndicators, indicators]);
+
+  // Actualizar CMF integrado en el chart
+  useEffect(() => {
+    if (!chartRef.current) return;
+
+    const cmfIndicator = calculatedIndicators.find(
+      (ind) => ind.type === 'cmf' && indicators.find((i) => i.id === ind.id)?.visible
+    );
+
+    if (cmfIndicator) {
+      const cmfData = cmfIndicator.data as TimeSeriesData[];
+      chartRef.current.setOscillatorData(
+        cmfIndicator.id,
+        [{ data: cmfData, color: cmfIndicator.color, lineWidth: 2 }],
+        { upperLine: 0.05, lowerLine: -0.05 } // CMF rango tipico -1 a 1, lineas de referencia
+      );
+    } else {
+      const allCmfIds = indicators
+        .filter(i => i.type === 'cmf' && !i.visible)
+        .map(i => i.id);
+      allCmfIds.forEach(id => chartRef.current?.removeOscillator(id));
+    }
+  }, [calculatedIndicators, indicators]);
+
+  // Actualizar MFI integrado en el chart
+  useEffect(() => {
+    if (!chartRef.current) return;
+
+    const mfiIndicator = calculatedIndicators.find(
+      (ind) => ind.type === 'mfi' && indicators.find((i) => i.id === ind.id)?.visible
+    );
+
+    if (mfiIndicator) {
+      const mfiData = mfiIndicator.data as TimeSeriesData[];
+      chartRef.current.setOscillatorData(
+        mfiIndicator.id,
+        [{ data: mfiData, color: mfiIndicator.color, lineWidth: 2 }],
+        { upperLine: 80, lowerLine: 20 } // MFI similar a RSI (0-100)
+      );
+    } else {
+      const allMfiIds = indicators
+        .filter(i => i.type === 'mfi' && !i.visible)
+        .map(i => i.id);
+      allMfiIds.forEach(id => chartRef.current?.removeOscillator(id));
+    }
+  }, [calculatedIndicators, indicators]);
+
+  // Actualizar OBV integrado en el chart
+  useEffect(() => {
+    if (!chartRef.current) return;
+
+    const obvIndicator = calculatedIndicators.find(
+      (ind) => ind.type === 'obv' && indicators.find((i) => i.id === ind.id)?.visible
+    );
+
+    if (obvIndicator) {
+      const obvData = obvIndicator.data as TimeSeriesData[];
+      chartRef.current.setOscillatorData(
+        obvIndicator.id,
+        [{ data: obvData, color: obvIndicator.color, lineWidth: 2 }],
+        { upperLine: undefined, lowerLine: undefined } // OBV no tiene lineas de referencia
+      );
+    } else {
+      const allObvIds = indicators
+        .filter(i => i.type === 'obv' && !i.visible)
+        .map(i => i.id);
+      allObvIds.forEach(id => chartRef.current?.removeOscillator(id));
+    }
+  }, [calculatedIndicators, indicators]);
 
   // Sincronizar price lines con anotaciones horizontales
   useEffect(() => {
@@ -784,13 +1191,21 @@ export const TradingChart = forwardRef<TradingChartRef, TradingChartProps>(funct
 
     const lines = annotations.lines || [];
     // Filtrar lineas diagonales que estan en la ventana visible
-    const diagonalLines = lines.filter((line) => {
-      if (line.type !== 'diagonal' || !line.endPoint) return false;
+    const allDiagonals = lines.filter((line) => line.type === 'diagonal' && line.endPoint);
+    const diagonalLines = allDiagonals.filter((line) => {
       // Usar isInWindow para filtrar por ventana visible
       const startTime = line.startPoint.time as number;
-      const endTime = line.endPoint.time as number;
+      const endTime = (line.endPoint as { time: number; price: number }).time as number;
       return isInWindow(Math.min(startTime, endTime), Math.max(startTime, endTime));
     });
+    if (allDiagonals.length > 0 && allDiagonals.length !== diagonalLines.length) {
+      console.log('[TradingChart] Diagonal lines filtered:', {
+        total: allDiagonals.length,
+        visible: diagonalLines.length,
+        windowStart: windowStartTime,
+        windowEnd: windowEndTime,
+      });
+    }
     const chartDimensions = chartRef.current.getChartDimensions();
 
     if (!chartDimensions) {
@@ -975,6 +1390,46 @@ export const TradingChart = forwardRef<TradingChartRef, TradingChartProps>(funct
     setHorizontalLinePositions(positions);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [annotations.lines, selectedIds, visibleLogicalRange]); // Recalcular cuando cambie el rango o escala
+
+  // Estado para posición del Train/Test Split Overlay
+  const [trainTestOverlayPosition, setTrainTestOverlayPosition] = useState<{
+    splitX: number | null;
+    dataStartX: number | null;
+    dataEndX: number | null;
+  } | null>(null);
+
+  // Calcular posición del Train/Test Split Overlay basado en datos reales
+  useEffect(() => {
+    if (!chartRef.current || trainTestSplit === null || trainTestSplit === undefined || sortedCandleData.length === 0) {
+      setTrainTestOverlayPosition(null);
+      return;
+    }
+
+    // Calcular el índice del split basado en el porcentaje
+    const splitIndex = Math.floor(sortedCandleData.length * (trainTestSplit / 100));
+    const clampedIndex = Math.min(Math.max(0, splitIndex), sortedCandleData.length - 1);
+
+    // Obtener timestamps
+    const firstCandle = sortedCandleData[0];
+    const lastCandle = sortedCandleData[sortedCandleData.length - 1];
+    const splitCandle = sortedCandleData[clampedIndex];
+
+    if (!firstCandle || !lastCandle || !splitCandle) {
+      setTrainTestOverlayPosition(null);
+      return;
+    }
+
+    // Convertir a coordenadas de pantalla
+    const dataStartX = chartRef.current.timeToCoordinate(firstCandle.time);
+    const dataEndX = chartRef.current.timeToCoordinate(lastCandle.time);
+    const splitX = chartRef.current.timeToCoordinate(splitCandle.time);
+
+    setTrainTestOverlayPosition({
+      splitX: splitX ?? null,
+      dataStartX: dataStartX ?? null,
+      dataEndX: dataEndX ?? null,
+    });
+  }, [trainTestSplit, sortedCandleData, visibleLogicalRange]); // Recalcular cuando cambie el split, datos o rango visible
 
   // Estado para posiciones de rectángulos (calculadas en coordenadas de pantalla)
   const [rectanglePositions, setRectanglePositions] = useState<
@@ -1237,13 +1692,41 @@ export const TradingChart = forwardRef<TradingChartRef, TradingChartProps>(funct
   const handleIndicatorRemove = useCallback((id: string) => {
     const indicator = indicators.find((ind) => ind.id === id);
     if (indicator) {
-      if (indicator.type === 'ema' || indicator.type === 'sma') {
+      // Simple line indicators
+      if (['ema', 'sma', 'vwma', 'vwap', 'parabolicSar', 'supertrend'].includes(indicator.type)) {
         chartRef.current?.removeLine(id);
-      } else if (indicator.type === 'bollinger') {
-        // Remove all 3 Bollinger lines
+      }
+      // 3-line channel indicators (Bollinger, Keltner, Donchian)
+      else if (['bollinger', 'keltnerChannels', 'donchianChannels'].includes(indicator.type)) {
         chartRef.current?.removeLine(`${id}-upper`);
         chartRef.current?.removeLine(`${id}-middle`);
         chartRef.current?.removeLine(`${id}-lower`);
+      }
+      // Ichimoku - 5 lines
+      else if (indicator.type === 'ichimoku') {
+        chartRef.current?.removeLine(`${id}-tenkan`);
+        chartRef.current?.removeLine(`${id}-kijun`);
+        chartRef.current?.removeLine(`${id}-senkouA`);
+        chartRef.current?.removeLine(`${id}-senkouB`);
+        chartRef.current?.removeLine(`${id}-chikou`);
+      }
+      // Pivot Points - 7 lines
+      else if (indicator.type === 'pivotPoints') {
+        chartRef.current?.removeLine(`${id}-pivot`);
+        chartRef.current?.removeLine(`${id}-r1`);
+        chartRef.current?.removeLine(`${id}-r2`);
+        chartRef.current?.removeLine(`${id}-r3`);
+        chartRef.current?.removeLine(`${id}-s1`);
+        chartRef.current?.removeLine(`${id}-s2`);
+        chartRef.current?.removeLine(`${id}-s3`);
+      }
+      // RSI uses dedicated method
+      else if (indicator.type === 'rsi') {
+        chartRef.current?.removeRSI();
+      }
+      // Generic oscillators
+      else if (['stochastic', 'williamsR', 'adx', 'cmf', 'mfi', 'obv'].includes(indicator.type)) {
+        chartRef.current?.removeOscillator(id);
       }
     }
     setIndicators((prev) => prev.filter((ind) => ind.id !== id));
@@ -1286,22 +1769,64 @@ export const TradingChart = forwardRef<TradingChartRef, TradingChartProps>(funct
   }, [importConfig, setAnnotations]);
 
   const handleVisibleLogicalRangeChange = useCallback((range: LogicalRange) => {
+    // Marcar que el cambio viene del chart principal
+    isMainChartRangeChangeRef.current = true;
     setVisibleLogicalRange(range);
-    // Actualizar ventana de datos si el usuario navego cerca del borde
-    updateWindowOffset(range);
+
+    // Solo actualizar ventana de datos si NO estamos cargando datos
+    // (updateWindowOffset puede causar loops si se llama durante la carga)
+    if (!isLoadingDataRef.current) {
+      updateWindowOffset(range);
+    }
+
+    // Reset flag después de un pequeño delay
+    setTimeout(() => {
+      isMainChartRangeChangeRef.current = false;
+    }, 50);
   }, [updateWindowOffset]);
+
+  // Handler para cambios de rango de TIEMPO desde el chart principal
+  const handleVisibleRangeChange = useCallback((from: Time, to: Time) => {
+    setVisibleTimeRange({ from, to });
+  }, []);
+
+  // Handler para cambios de rango de TIEMPO desde paneles de indicadores (RSI, MACD)
+  const handleIndicatorTimeRangeChange = useCallback((range: { from: Time; to: Time } | null) => {
+    if (!range) return;
+    setVisibleTimeRange(range);
+    // Sincronizar el chart principal usando tiempo
+    if (chartRef.current) {
+      chartRef.current.setVisibleRange(range.from, range.to);
+    }
+  }, []);
 
   // Ref para trackear si existe la línea de preview
   const previewLineExistsRef = useRef(false);
 
   const handleCrosshairMove = useCallback((data: OHLCVCrosshairData | null) => {
     // Prevenir recursión infinita - verificar ANTES de cualquier setState
-    if (isUpdatingPreviewRef.current) {
+    if (isUpdatingPreviewRef.current || isLoadingDataRef.current) {
       return;
     }
 
+    // Evitar actualizaciones innecesarias comparando con el valor anterior
+    const prev = crosshairDataRef.current;
+    const isEqual = prev === data || (
+      prev !== null && data !== null &&
+      prev.time === data.time &&
+      prev.price === data.price &&
+      prev.open === data.open &&
+      prev.high === data.high &&
+      prev.low === data.low &&
+      prev.close === data.close
+    );
+
     crosshairDataRef.current = data; // Actualizar ref (no causa re-render)
-    setCrosshairData(data); // Actualizar estado solo para UI
+
+    // Solo actualizar estado si los datos realmente cambiaron
+    if (!isEqual) {
+      setCrosshairData(data);
+    }
 
     // Preview de línea de tendencia mientras se dibuja
     if (pendingPoint && activeTool === 'diagonal' && data && chartRef.current) {
@@ -1468,8 +1993,7 @@ export const TradingChart = forwardRef<TradingChartRef, TradingChartProps>(funct
     return volume.toFixed(2);
   };
 
-  // Obtener datos de indicadores para paneles
-  const rsiData = calculatedIndicators.find((ind) => ind.type === 'rsi' && indicators.find((i) => i.id === ind.id)?.visible);
+  // Obtener datos de indicadores para paneles (osciladores ahora están integrados en el chart principal)
   const macdData = calculatedIndicators.find((ind) => ind.type === 'macd' && indicators.find((i) => i.id === ind.id)?.visible);
 
   // Obtener anotación seleccionada para el editor (primera seleccionada)
@@ -1621,6 +2145,7 @@ export const TradingChart = forwardRef<TradingChartRef, TradingChartProps>(funct
               showVolume={hasVolume}
               onCrosshairMove={handleCrosshairMove}
               onVisibleLogicalRangeChange={handleVisibleLogicalRangeChange}
+              onVisibleRangeChange={handleVisibleRangeChange}
               onClick={handleChartClick}
             />
             {/* SVG Overlay para líneas de tendencia - se extienden hasta los bordes */}
@@ -1940,20 +2465,14 @@ export const TradingChart = forwardRef<TradingChartRef, TradingChartProps>(funct
             })}
           </div>
 
-          {rsiData && (
-            <RSIPanel
-              data={rsiData.data as IndicatorResult[]}
-              color={rsiData.color}
-              theme={themeColors}
-              visibleLogicalRange={visibleLogicalRange}
-            />
-          )}
+          {/* RSI ahora está integrado en el chart principal - comparte el mismo time scale */}
 
           {macdData && (
             <MACDPanel
               data={macdData.data as MACDResult[]}
               theme={themeColors}
-              visibleLogicalRange={visibleLogicalRange}
+              visibleTimeRange={visibleTimeRange}
+              onVisibleTimeRangeChange={handleIndicatorTimeRangeChange}
             />
           )}
 
@@ -2007,6 +2526,39 @@ export const TradingChart = forwardRef<TradingChartRef, TradingChartProps>(funct
                 selectAnnotation(null);
               }}
             />
+          )}
+
+          {/* Train/Test Split Overlay - posicionado según datos reales */}
+          {trainTestOverlayPosition && trainTestOverlayPosition.splitX !== null && (
+            <div className={styles.trainTestOverlay}>
+              {/* Area de entrenamiento (desde inicio de datos hasta split) */}
+              <div
+                className={styles.trainArea}
+                style={{
+                  left: trainTestOverlayPosition.dataStartX !== null
+                    ? `${Math.max(0, trainTestOverlayPosition.dataStartX)}px`
+                    : '0',
+                  width: trainTestOverlayPosition.dataStartX !== null
+                    ? `${Math.max(0, trainTestOverlayPosition.splitX - trainTestOverlayPosition.dataStartX)}px`
+                    : `${trainTestOverlayPosition.splitX}px`,
+                }}
+              >
+                <span className={styles.trainLabel}>TRAIN ({trainTestSplit}%)</span>
+              </div>
+              {/* Area de prueba (desde split hasta fin de datos) */}
+              <div
+                className={styles.testArea}
+                style={{
+                  left: `${trainTestOverlayPosition.splitX}px`,
+                  width: trainTestOverlayPosition.dataEndX !== null
+                    ? `${Math.max(0, trainTestOverlayPosition.dataEndX - trainTestOverlayPosition.splitX)}px`
+                    : 'auto',
+                  right: trainTestOverlayPosition.dataEndX === null ? '0' : 'auto',
+                }}
+              >
+                <span className={styles.testLabel}>TEST ({100 - (trainTestSplit ?? 0)}%)</span>
+              </div>
+            </div>
           )}
         </div>
       </div>

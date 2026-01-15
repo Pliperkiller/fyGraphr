@@ -69,3 +69,22 @@
 .actionButton:last-child:hover {
   color: #ef5350;
 }
+
+.backtestItem {
+  border-color: rgba(255, 152, 0, 0.4);
+  background: rgba(255, 152, 0, 0.08);
+}
+
+.backtestBadge {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  font-size: 9px;
+  font-weight: 700;
+  color: #fff;
+  background: #ff9800;
+  border-radius: 3px;
+  flex-shrink: 0;
+}

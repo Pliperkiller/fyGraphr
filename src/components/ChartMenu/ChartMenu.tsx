@@ -11,11 +11,28 @@ import type { CandleData, VolumeData } from '../../types/ohlcv';
 import styles from './ChartMenu.module.css';
 
 interface ChartMenuProps {
-  onDataLoaded?: (candles: CandleData[], volume: VolumeData[], startDate?: Date, endDate?: Date) => void;
+  /**
+   * Callback cuando se cargan datos OHLCV
+   * @param candles - Velas para mostrar (sin warmup)
+   * @param volume - Volumen para mostrar (sin warmup)
+   * @param startDate - Fecha de inicio solicitada
+   * @param endDate - Fecha de fin solicitada
+   * @param allCandles - Todas las velas incluyendo warmup (para indicadores)
+   * @param warmupCount - Número de velas de warmup al inicio
+   */
+  onDataLoaded?: (
+    candles: CandleData[],
+    volume: VolumeData[],
+    startDate?: Date,
+    endDate?: Date,
+    allCandles?: CandleData[],
+    warmupCount?: number
+  ) => void;
   onSymbolChange?: (symbol: string, exchange: string) => void;
   onTimeframeChange?: (timeframe: string) => void;
   onLiveModeChange?: (isLive: boolean) => void;
   className?: string;
+  collapsed?: boolean;
 }
 
 export function ChartMenu({
@@ -24,6 +41,7 @@ export function ChartMenu({
   onTimeframeChange,
   onLiveModeChange,
   className,
+  collapsed,
 }: ChartMenuProps) {
   // Hooks de datos
   const {
@@ -144,7 +162,7 @@ export function ChartMenu({
     });
 
     if (data) {
-      onDataLoaded?.(data.candles, data.volume, startDateObj, endDateObj);
+      onDataLoaded?.(data.candles, data.volume, startDateObj, endDateObj, data.allCandles, data.warmupCount);
     }
   }, [selectedExchange, selectedSymbol, selectedTimeframe, startDate, endDate, fetchOHLCV, onDataLoaded]);
 
@@ -170,7 +188,7 @@ export function ChartMenu({
       });
 
       if (data) {
-        onDataLoaded?.(data.candles, data.volume, startDateObj, endDateObj);
+        onDataLoaded?.(data.candles, data.volume, startDateObj, endDateObj, data.allCandles, data.warmupCount);
       }
     },
     [selectedExchange, selectedSymbol, selectedTimeframe, fetchOHLCV, onDataLoaded]
@@ -182,6 +200,11 @@ export function ChartMenu({
   const isLoading = exchangesLoading || symbolsLoading || ohlcvLoading;
   const error = exchangesError || ohlcvError;
   const canLoadData = selectedExchange && selectedSymbol && startDate && endDate && !isLoading;
+
+  // Si está colapsado, no renderizar contenido
+  if (collapsed) {
+    return null;
+  }
 
   return (
     <div className={`${styles.chartMenu} ${className || ''}`}>
@@ -359,7 +382,7 @@ export function ChartMenu({
           {/* Botones de carga rapida */}
           <div className={styles.quickLoad}>
             <span className={styles.quickLabel}>Rapido:</span>
-            {[100, 500, 1000].map((count) => (
+            {[100, 500, 1000, 5000, 10000, 20000].map((count) => (
               <button
                 key={count}
                 className={styles.quickBtn}

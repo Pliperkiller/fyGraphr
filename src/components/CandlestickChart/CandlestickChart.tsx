@@ -1,6 +1,7 @@
 import { useRef, useImperativeHandle, forwardRef } from 'react';
 import type { Time } from 'lightweight-charts';
 import { useCandlestickChart, type OHLCVCrosshairData, type ChartMarker, type LogicalRange } from './useCandlestickChart';
+export type { LogicalRange } from './useCandlestickChart';
 import type { CandleData, VolumeData, TimeSeriesData, ThemeColors } from '../../types';
 import styles from './CandlestickChart.module.css';
 
@@ -22,8 +23,19 @@ export interface CandlestickChartRef {
   getContainerElement: () => HTMLDivElement | null;
   fitContent: () => void;
   setVisibleRange: (from: Time, to: Time) => void;
+  setVisibleLogicalRange: (range: LogicalRange) => void;
   zoomIn: () => void;
   zoomOut: () => void;
+  // Osciladores integrados
+  setRSIData: (data: TimeSeriesData[], color: string, overbought?: number, oversold?: number, sellThreshold?: number) => void;
+  removeRSI: () => void;
+  setOscillatorData: (id: string, data: Array<{ data: TimeSeriesData[]; color: string; lineWidth?: number }>, options?: {
+    upperLine?: number;
+    lowerLine?: number;
+    upperLineColor?: string;
+    lowerLineColor?: string;
+  }) => void;
+  removeOscillator: (id: string) => void;
 }
 
 interface CandlestickChartProps {
@@ -60,8 +72,13 @@ export const CandlestickChart = forwardRef<CandlestickChartRef, CandlestickChart
       getChartDimensions,
       fitContent,
       setVisibleRange,
+      setVisibleLogicalRange,
       zoomIn,
       zoomOut,
+      setRSIData,
+      removeRSI,
+      setOscillatorData,
+      removeOscillator,
     } = useCandlestickChart(containerRef, {
       theme,
       showVolume,
@@ -91,10 +108,15 @@ export const CandlestickChart = forwardRef<CandlestickChartRef, CandlestickChart
         getContainerElement: () => containerRef.current,
         fitContent,
         setVisibleRange,
+        setVisibleLogicalRange,
         zoomIn,
         zoomOut,
+        setRSIData,
+        removeRSI,
+        setOscillatorData,
+        removeOscillator,
       }),
-      [setCandleData, setVolumeData, setLineData, removeLine, addPriceLine, removePriceLine, clearAllPriceLines, setMarkers, clearMarkers, timeToCoordinate, priceToCoordinate, coordinatesToPriceAndTime, getBarSpacing, getChartDimensions, fitContent, setVisibleRange, zoomIn, zoomOut]
+      [setCandleData, setVolumeData, setLineData, removeLine, addPriceLine, removePriceLine, clearAllPriceLines, setMarkers, clearMarkers, timeToCoordinate, priceToCoordinate, coordinatesToPriceAndTime, getBarSpacing, getChartDimensions, fitContent, setVisibleRange, setVisibleLogicalRange, zoomIn, zoomOut, setRSIData, removeRSI, setOscillatorData, removeOscillator]
     );
 
     return (

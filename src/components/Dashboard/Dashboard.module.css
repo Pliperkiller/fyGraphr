@@ -129,8 +129,41 @@
 
 /* Menu container */
 .menuContainer {
+  position: relative;
   padding: 16px 20px;
   border-bottom: 1px solid var(--border-color, #313244);
+  transition: padding 0.3s ease;
+}
+
+.menuContainer.menuCollapsed {
+  padding: 8px 20px;
+  border-bottom: 1px solid var(--border-color, #313244);
+}
+
+/* Menu toggle button */
+.menuToggle {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  width: 28px;
+  height: 28px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg-primary, #11111b);
+  border: 1px solid var(--border-color, #313244);
+  border-radius: 4px;
+  color: var(--text-secondary, #a6adc8);
+  font-size: 10px;
+  cursor: pointer;
+  transition: all 0.2s;
+  z-index: 10;
+}
+
+.menuToggle:hover {
+  background: var(--bg-hover, #252535);
+  border-color: var(--accent-color, #89b4fa);
+  color: var(--text-primary, #cdd6f4);
 }
 
 /* Strategy toggle button */
@@ -154,6 +187,7 @@
 .mainArea {
   flex: 1;
   display: flex;
+  position: relative;
   min-height: 0;
   overflow: hidden;
 }
@@ -164,6 +198,8 @@
   position: relative;
   min-height: 0;
   overflow: hidden;
+  /* El chart ocupa todo el espacio, sidebar se superpone */
+  width: 100%;
 }
 
 .chart {
@@ -209,12 +245,25 @@
   margin: 0;
 }
 
-/* Sidebar (futuro) */
+/* Sidebar - overlay que se superpone al chart */
 .sidebar {
-  width: 320px;
+  position: absolute;
+  right: 0;
+  top: 0;
+  bottom: 0;
+  width: 380px;
   background: var(--bg-secondary, #1e1e2e);
   border-left: 1px solid var(--border-color, #313244);
   overflow-y: auto;
+  z-index: 50;
+  box-shadow: -4px 0 20px rgba(0, 0, 0, 0.3);
+  transition: transform 0.2s ease-out, opacity 0.2s ease-out;
+}
+
+.sidebar.sidebarHidden {
+  transform: translateX(100%);
+  opacity: 0;
+  pointer-events: none;
 }
 
 /* Footer (futuro) */

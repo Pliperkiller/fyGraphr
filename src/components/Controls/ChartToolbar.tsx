@@ -1,5 +1,6 @@
 import { useRef } from 'react';
 import type { IndicatorType, Theme } from '../../types';
+import { IndicatorDropdown } from './IndicatorDropdown';
 import styles from './Controls.module.css';
 
 interface ChartToolbarProps {
@@ -18,13 +19,6 @@ interface ChartToolbarProps {
   tradesCount?: number;
 }
 
-const indicators: { type: IndicatorType; label: string }[] = [
-  { type: 'ema', label: 'EMA' },
-  { type: 'sma', label: 'SMA' },
-  { type: 'rsi', label: 'RSI' },
-  { type: 'macd', label: 'MACD' },
-  { type: 'bollinger', label: 'BB' },
-];
 
 export function ChartToolbar({
   symbol,
@@ -81,17 +75,7 @@ export function ChartToolbar({
       </div>
 
       <div className={styles.section}>
-        <span className={styles.label}>Indicadores:</span>
-        {indicators.map((ind) => (
-          <button
-            key={ind.type}
-            className={styles.indicatorButton}
-            onClick={() => onIndicatorAdd(ind.type)}
-            title={`Agregar ${ind.label}`}
-          >
-            {ind.label}
-          </button>
-        ))}
+        <IndicatorDropdown onIndicatorAdd={onIndicatorAdd} />
       </div>
 
       <div className={styles.section}>

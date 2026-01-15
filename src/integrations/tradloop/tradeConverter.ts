@@ -18,10 +18,25 @@ export function convertBacktestTradeToTrade(backtestTrade: BacktestTrade): Trade
   const entryDate = new Date(backtestTrade.entry_time);
   const exitDate = new Date(backtestTrade.exit_time);
 
+  // Validar que las fechas son válidas y no son de 1970 (señal de timestamps incorrectos)
+  const entryTime = Math.floor(entryDate.getTime() / 1000);
+  const exitTime = Math.floor(exitDate.getTime() / 1000);
+
+  // Detectar timestamps sospechosos (antes del año 2000 = probablemente error)
+  const year2000Unix = 946684800; // 2000-01-01 00:00:00 UTC
+  if (entryTime < year2000Unix || exitTime < year2000Unix) {
+    console.warn(
+      `[tradeConverter] Trade ${backtestTrade.id} tiene timestamps sospechosos:`,
+      `entry_time="${backtestTrade.entry_time}" -> ${entryDate.toISOString()}`,
+      `exit_time="${backtestTrade.exit_time}" -> ${exitDate.toISOString()}`,
+      'Esto puede indicar un problema con los datos OHLCV del backend.'
+    );
+  }
+
   return {
     id: String(backtestTrade.id),
-    entryTime: Math.floor(entryDate.getTime() / 1000) as Time,
-    exitTime: Math.floor(exitDate.getTime() / 1000) as Time,
+    entryTime: entryTime as Time,
+    exitTime: exitTime as Time,
     entryPrice: backtestTrade.entry_price,
     exitPrice: backtestTrade.exit_price,
     quantity: backtestTrade.quantity,

@@ -210,6 +210,7 @@ export function useExchanges(options: UseExchangesOptions = {}): UseExchangesRet
 export function usePopularExchanges(): string[] {
   return useMemo(
     () => [
+      // Spot
       'binance',
       'coinbase',
       'kraken',
@@ -220,6 +221,9 @@ export function usePopularExchanges(): string[] {
       'gateio',
       'huobi',
       'bitget',
+      // Futuros
+      'binanceusdm',
+      'binancecoinm',
     ],
     []
   );

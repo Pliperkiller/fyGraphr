@@ -77,6 +77,7 @@ export interface OHLCVResponse {
   timeframe: string;
   exchange: string;
   count: number;
+  warmup_count: number;  // Número de velas de warmup al inicio (para cálculo de indicadores)
   data: OHLCVCandle[];
 }
 
@@ -308,7 +309,8 @@ export interface BacktestRequest {
   start_date: string;
   end_date: string;
   initial_capital?: number;
-  commission?: number;
+  maker_fee?: number;  // Fee para órdenes limit (%)
+  taker_fee?: number;  // Fee para órdenes market (%)
   slippage?: number;
   parameters?: Record<string, number | string | boolean>;
 }
@@ -330,13 +332,19 @@ export interface BacktestTrade {
   pnl: number;
   return_pct: number;
   reason: string;
+  // Detalles de comisiones
+  commission_total?: number;
+  commission_entry?: number;
+  commission_entry_type?: 'maker' | 'taker';
+  commission_exit?: number;
+  commission_exit_type?: 'maker' | 'taker';
 }
 
 export interface BacktestMetrics {
   total_return_pct: number;
   sharpe_ratio: number;
   max_drawdown_pct: number;
-  win_rate: number;
+  win_rate_pct: number;
   profit_factor: number;
   total_trades: number;
   avg_trade_return: number;
@@ -371,11 +379,24 @@ export interface OptimizationRequest {
   objective_metric?: string;
   parameters: OptimizationParameterRange[];
   max_iterations?: number;
+  train_split?: number; // Porcentaje de datos para entrenamiento (0.0 - 1.0)
 }
 
 export interface OptimizationResultEntry {
   params: Record<string, number>;
   score: number;
+}
+
+export interface OptimizationMetrics {
+  total_return_pct?: number | null;
+  sharpe_ratio?: number | null;
+  max_drawdown_pct?: number | null;
+  win_rate_pct?: number | null;
+  profit_factor?: number | null;
+  total_trades?: number | null;
+  avg_trade_return?: number | null;
+  error?: string;
+  [key: string]: number | string | null | undefined;
 }
 
 export interface OptimizationResult {
@@ -385,6 +406,11 @@ export interface OptimizationResult {
   iterations: number;
   all_results: OptimizationResultEntry[];
   objective_metric: string;
+  train_split?: number;
+  train_samples?: number;
+  test_samples?: number;
+  train_metrics?: OptimizationMetrics | null;
+  test_metrics?: OptimizationMetrics | null;
 }
 
 // ============ Endpoints de Estrategias ============

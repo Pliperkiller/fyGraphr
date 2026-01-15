@@ -5,14 +5,15 @@ import {
   type IChartApi,
   type ISeriesApi,
   type LineData,
+  type Time,
   ColorType,
 } from 'lightweight-charts';
 import type { ThemeColors, IndicatorResult } from '../../types';
 import styles from './IndicatorPanels.module.css';
 
-interface LogicalRange {
-  from: number;
-  to: number;
+interface TimeRange {
+  from: Time;
+  to: Time;
 }
 
 interface RSIPanelProps {
@@ -22,7 +23,9 @@ interface RSIPanelProps {
   height?: number;
   overbought?: number;
   oversold?: number;
-  visibleLogicalRange?: LogicalRange | null;
+  sellThreshold?: number;
+  visibleTimeRange?: TimeRange | null;
+  onVisibleTimeRangeChange?: (range: TimeRange | null) => void;
 }
 
 export function RSIPanel({
@@ -32,11 +35,17 @@ export function RSIPanel({
   height = 150,
   overbought = 70,
   oversold = 30,
-  visibleLogicalRange,
+  sellThreshold,
+  visibleTimeRange,
+  onVisibleTimeRangeChange,
 }: RSIPanelProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
   const seriesRef = useRef<ISeriesApi<'Line'> | null>(null);
+  const overboughtLineRef = useRef<ISeriesApi<'Line'> | null>(null);
+  const oversoldLineRef = useRef<ISeriesApi<'Line'> | null>(null);
+  const sellThresholdLineRef = useRef<ISeriesApi<'Line'> | null>(null);
+  const isUpdatingRange = useRef(false);
 
   useEffect(() => {
     if (!containerRef.current) return;
@@ -64,7 +73,7 @@ export function RSIPanel({
       },
     });
 
-    // Líneas de referencia
+    // Línea de sobrecompra (overbought)
     const overboughtLine = chart.addSeries(LineSeries, {
       color: 'rgba(239, 83, 80, 0.5)',
       lineWidth: 1,
@@ -72,7 +81,9 @@ export function RSIPanel({
       priceLineVisible: false,
       lastValueVisible: false,
     });
+    overboughtLineRef.current = overboughtLine;
 
+    // Línea de sobreventa (oversold)
     const oversoldLine = chart.addSeries(LineSeries, {
       color: 'rgba(38, 166, 154, 0.5)',
       lineWidth: 1,
@@ -80,6 +91,17 @@ export function RSIPanel({
       priceLineVisible: false,
       lastValueVisible: false,
     });
+    oversoldLineRef.current = oversoldLine;
+
+    // Línea de sell threshold (opcional, punteada naranja)
+    const sellThresholdLine = chart.addSeries(LineSeries, {
+      color: 'rgba(255, 152, 0, 0.7)',
+      lineWidth: 1,
+      lineStyle: 3, // Dotted
+      priceLineVisible: false,
+      lastValueVisible: false,
+    });
+    sellThresholdLineRef.current = sellThresholdLine;
 
     // Serie RSI
     const rsiSeries = chart.addSeries(LineSeries, {
@@ -92,11 +114,13 @@ export function RSIPanel({
     chartRef.current = chart;
     seriesRef.current = rsiSeries;
 
-    // Establecer líneas de referencia
-    if (data.length > 0) {
-      const times = data.map((d) => d.time);
-      overboughtLine.setData(times.map((t) => ({ time: t, value: overbought })) as LineData[]);
-      oversoldLine.setData(times.map((t) => ({ time: t, value: oversold })) as LineData[]);
+    // Suscribirse a cambios de rango visible (basado en TIEMPO, no índices)
+    if (onVisibleTimeRangeChange) {
+      chart.timeScale().subscribeVisibleTimeRangeChange((range) => {
+        if (!isUpdatingRange.current && range) {
+          onVisibleTimeRangeChange({ from: range.from as Time, to: range.to as Time });
+        }
+      });
     }
 
     const resizeObserver = new ResizeObserver((entries) => {
@@ -109,7 +133,28 @@ export function RSIPanel({
       resizeObserver.disconnect();
       chart.remove();
     };
-  }, [theme, height, overbought, oversold]);
+  }, [theme, height, onVisibleTimeRangeChange]);
+
+  // Actualizar líneas de referencia cuando cambian los valores o los datos
+  useEffect(() => {
+    if (data.length > 0) {
+      const times = data.map((d) => d.time);
+
+      if (overboughtLineRef.current) {
+        overboughtLineRef.current.setData(times.map((t) => ({ time: t, value: overbought })) as LineData[]);
+      }
+      if (oversoldLineRef.current) {
+        oversoldLineRef.current.setData(times.map((t) => ({ time: t, value: oversold })) as LineData[]);
+      }
+      if (sellThresholdLineRef.current) {
+        if (sellThreshold && sellThreshold > 0) {
+          sellThresholdLineRef.current.setData(times.map((t) => ({ time: t, value: sellThreshold })) as LineData[]);
+        } else {
+          sellThresholdLineRef.current.setData([]);
+        }
+      }
+    }
+  }, [data, overbought, oversold, sellThreshold]);
 
   useEffect(() => {
     if (seriesRef.current && data.length > 0) {
@@ -123,15 +168,20 @@ export function RSIPanel({
     }
   }, [color]);
 
-  // Sincronizar rango visible con el gráfico principal (usando logical range)
+  // Sincronizar rango visible con el gráfico principal (usando TIEMPO, no índices)
   useEffect(() => {
-    if (chartRef.current && visibleLogicalRange) {
-      chartRef.current.timeScale().setVisibleLogicalRange({
-        from: visibleLogicalRange.from,
-        to: visibleLogicalRange.to,
+    if (chartRef.current && visibleTimeRange) {
+      isUpdatingRange.current = true;
+      chartRef.current.timeScale().setVisibleRange({
+        from: visibleTimeRange.from,
+        to: visibleTimeRange.to,
       });
+      // Reset flag después de un pequeño delay
+      setTimeout(() => {
+        isUpdatingRange.current = false;
+      }, 50);
     }
-  }, [visibleLogicalRange]);
+  }, [visibleTimeRange]);
 
   return (
     <div className={styles.panel}>

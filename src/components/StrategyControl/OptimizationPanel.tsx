@@ -23,6 +23,10 @@ export interface OptimizationPanelProps {
   endDate: string;
   /** Callback para aplicar parámetros optimizados en backtest */
   onApplyParams?: (strategyId: string, params: Record<string, number>) => void;
+  /** Train/Test split controlado externamente (0-100, null = no mostrar overlay) */
+  trainTestSplit?: number | null;
+  /** Callback cuando cambia el train/test split */
+  onTrainTestSplitChange?: (value: number | null) => void;
 }
 
 interface ParameterRangeConfig {
@@ -40,6 +44,8 @@ export function OptimizationPanel({
   startDate,
   endDate,
   onApplyParams,
+  trainTestSplit: externalTrainTestSplit,
+  onTrainTestSplitChange,
 }: OptimizationPanelProps) {
   const { strategies } = useBacktest({ autoLoadStrategies: true });
   const { currentJob, result, isLoading, isRunning, error, runOptimization, cancel, clearResult } =
@@ -51,6 +57,22 @@ export function OptimizationPanel({
   const [maxIterations, setMaxIterations] = useState(100);
   const [initialCapital, setInitialCapital] = useState(10000);
   const [parameterRanges, setParameterRanges] = useState<ParameterRangeConfig[]>([]);
+  // Train/Test split - usar estado externo si está disponible
+  const [internalTrainTestSplit, setInternalTrainTestSplit] = useState(70);
+
+  // Usar valor externo si está definido (incluyendo 0), sino usar interno
+  const trainTestSplit = externalTrainTestSplit !== null && externalTrainTestSplit !== undefined
+    ? externalTrainTestSplit
+    : internalTrainTestSplit;
+
+  // Handler para cambio del slider
+  const handleTrainTestSplitChange = useCallback((value: number) => {
+    if (onTrainTestSplitChange) {
+      onTrainTestSplitChange(value);
+    } else {
+      setInternalTrainTestSplit(value);
+    }
+  }, [onTrainTestSplitChange]);
 
   // Obtener estrategia seleccionada
   const strategy = useMemo(
@@ -111,6 +133,7 @@ export function OptimizationPanel({
         objective_metric: objectiveMetric,
         parameters: enabledParams,
         max_iterations: maxIterations,
+        train_split: trainTestSplit / 100, // Convertir a decimal (0.0 - 1.0)
       });
     } catch (err) {
       console.error('Error running optimization:', err);
@@ -127,6 +150,7 @@ export function OptimizationPanel({
     objectiveMetric,
     parameterRanges,
     maxIterations,
+    trainTestSplit,
     runOptimization,
   ]);
 
@@ -290,6 +314,33 @@ export function OptimizationPanel({
         </div>
       </div>
 
+      {/* Train/Test Split */}
+      <div className={styles.section}>
+        <div className={styles.sectionTitle}>Train / Test Split</div>
+        <div className={styles.splitControl}>
+          <div
+            className={styles.splitSliderTrack}
+            style={{
+              background: `linear-gradient(to right, #22c55e 0%, #22c55e ${trainTestSplit}%, #3b82f6 ${trainTestSplit}%, #3b82f6 100%)`
+            }}
+          >
+            <input
+              type="range"
+              className={styles.splitSlider}
+              min={10}
+              max={90}
+              value={trainTestSplit}
+              onChange={(e) => handleTrainTestSplitChange(parseInt(e.target.value))}
+              disabled={isRunning}
+            />
+          </div>
+          <div className={styles.splitLabels}>
+            <span className={styles.splitTrain}>Train: {trainTestSplit}%</span>
+            <span className={styles.splitTest}>Test: {100 - trainTestSplit}%</span>
+          </div>
+        </div>
+      </div>
+
       {/* Boton de ejecucion */}
       <div className={styles.section}>
         {!isRunning ? (
@@ -376,6 +427,132 @@ export function OptimizationPanel({
               <div className={styles.metricValue}>{result.iterations}</div>
             </div>
           </div>
+
+          {/* Comparación Train vs Test */}
+          {result.train_metrics && result.test_metrics && (
+            <div style={{ marginTop: 20 }}>
+              <div className={styles.sectionTitle} style={{ marginBottom: 12 }}>
+                Validación Train / Test
+              </div>
+
+              {/* Tabla de comparación */}
+              <div style={{
+                display: 'grid',
+                gridTemplateColumns: '1fr 1fr 1fr',
+                gap: 8,
+                fontSize: 11,
+                background: 'var(--bg-primary, #11111b)',
+                borderRadius: 6,
+                padding: 12,
+              }}>
+                {/* Header */}
+                <div style={{ fontWeight: 600, color: 'var(--text-secondary)' }}>Métrica</div>
+                <div style={{ fontWeight: 600, color: '#22c55e', textAlign: 'right' }}>Train</div>
+                <div style={{ fontWeight: 600, color: '#3b82f6', textAlign: 'right' }}>Test</div>
+
+                {/* Sharpe Ratio */}
+                <div style={{ color: 'var(--text-secondary)' }}>Sharpe Ratio</div>
+                <div style={{ textAlign: 'right', color: 'var(--text-primary)' }}>
+                  {result.train_metrics.sharpe_ratio?.toFixed(2) ?? '-'}
+                </div>
+                <div style={{
+                  textAlign: 'right',
+                  color: (result.test_metrics.sharpe_ratio ?? 0) >= (result.train_metrics.sharpe_ratio ?? 0) * 0.7
+                    ? '#a6e3a1' : '#f38ba8'
+                }}>
+                  {result.test_metrics.sharpe_ratio?.toFixed(2) ?? '-'}
+                </div>
+
+                {/* Total Return */}
+                <div style={{ color: 'var(--text-secondary)' }}>Return %</div>
+                <div style={{ textAlign: 'right', color: 'var(--text-primary)' }}>
+                  {result.train_metrics.total_return_pct?.toFixed(2) ?? '-'}%
+                </div>
+                <div style={{
+                  textAlign: 'right',
+                  color: (result.test_metrics.total_return_pct ?? 0) >= 0 ? '#a6e3a1' : '#f38ba8'
+                }}>
+                  {result.test_metrics.total_return_pct?.toFixed(2) ?? '-'}%
+                </div>
+
+                {/* Win Rate */}
+                <div style={{ color: 'var(--text-secondary)' }}>Win Rate</div>
+                <div style={{ textAlign: 'right', color: 'var(--text-primary)' }}>
+                  {result.train_metrics.win_rate_pct != null
+                    ? (result.train_metrics.win_rate_pct as number).toFixed(1)
+                    : '-'}%
+                </div>
+                <div style={{ textAlign: 'right', color: 'var(--text-primary)' }}>
+                  {result.test_metrics.win_rate_pct != null
+                    ? (result.test_metrics.win_rate_pct as number).toFixed(1)
+                    : '-'}%
+                </div>
+
+                {/* Max Drawdown */}
+                <div style={{ color: 'var(--text-secondary)' }}>Max Drawdown</div>
+                <div style={{ textAlign: 'right', color: '#f38ba8' }}>
+                  {result.train_metrics.max_drawdown_pct?.toFixed(2) ?? '-'}%
+                </div>
+                <div style={{ textAlign: 'right', color: '#f38ba8' }}>
+                  {result.test_metrics.max_drawdown_pct?.toFixed(2) ?? '-'}%
+                </div>
+
+                {/* Total Trades */}
+                <div style={{ color: 'var(--text-secondary)' }}>Trades</div>
+                <div style={{ textAlign: 'right', color: 'var(--text-primary)' }}>
+                  {result.train_metrics.total_trades ?? '-'}
+                </div>
+                <div style={{ textAlign: 'right', color: 'var(--text-primary)' }}>
+                  {result.test_metrics.total_trades ?? '-'}
+                </div>
+              </div>
+
+              {/* Indicador de Overfitting */}
+              {(() => {
+                const trainSharpe = result.train_metrics?.sharpe_ratio ?? 0;
+                const testSharpe = result.test_metrics?.sharpe_ratio ?? 0;
+                const degradation = trainSharpe !== 0 ? ((trainSharpe - testSharpe) / Math.abs(trainSharpe)) * 100 : 0;
+
+                let status: 'good' | 'warning' | 'bad' = 'good';
+                let message = '';
+
+                if (testSharpe <= 0 && trainSharpe > 0) {
+                  status = 'bad';
+                  message = 'Posible overfitting severo - Test negativo';
+                } else if (degradation > 50) {
+                  status = 'bad';
+                  message = `Degradación alta: ${degradation.toFixed(0)}%`;
+                } else if (degradation > 30) {
+                  status = 'warning';
+                  message = `Degradación moderada: ${degradation.toFixed(0)}%`;
+                } else {
+                  status = 'good';
+                  message = 'Buena generalización';
+                }
+
+                const colors = {
+                  good: { bg: 'rgba(166, 227, 161, 0.15)', border: '#a6e3a1', text: '#a6e3a1' },
+                  warning: { bg: 'rgba(249, 226, 175, 0.15)', border: '#f9e2af', text: '#f9e2af' },
+                  bad: { bg: 'rgba(243, 139, 168, 0.15)', border: '#f38ba8', text: '#f38ba8' },
+                };
+
+                return (
+                  <div style={{
+                    marginTop: 12,
+                    padding: '8px 12px',
+                    background: colors[status].bg,
+                    border: `1px solid ${colors[status].border}`,
+                    borderRadius: 6,
+                    fontSize: 11,
+                    color: colors[status].text,
+                    fontWeight: 500,
+                  }}>
+                    {message}
+                  </div>
+                );
+              })()}
+            </div>
+          )}
 
           {/* Botón para aplicar al backtest */}
           {onApplyParams && (

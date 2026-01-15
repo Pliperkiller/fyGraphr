@@ -2,6 +2,7 @@ import { useState, useCallback, useRef } from 'react';
 import { TradingChart, type TradingChartRef } from '../TradingChart';
 import { ChartMenu } from '../ChartMenu';
 import { StrategyControl } from '../StrategyControl';
+import { TradeNavigatorPanel } from '../TradeNavigator';
 import { useLiveCandles, type BacktestTrade } from '../../integrations/tradloop';
 import type { CandleData, VolumeData, OHLCVData, Timeframe } from '../../types/ohlcv';
 import styles from './Dashboard.module.css';
@@ -19,12 +20,22 @@ export function Dashboard() {
   const [currentTimeframe, setCurrentTimeframe] = useState<Timeframe>('1h');
   const [isLiveMode, setIsLiveMode] = useState(false);
   const [chartData, setChartData] = useState<OHLCVData[]>([]);
+  // Datos completos incluyendo warmup para cálculo de indicadores
+  const [indicatorData, setIndicatorData] = useState<OHLCVData[]>([]);
+  const [warmupCount, setWarmupCount] = useState<number>(0);
   const [showStrategyPanel, setShowStrategyPanel] = useState(false);
   const [dateRange, setDateRange] = useState<{ start?: Date; end?: Date }>({});
   // Trades de backtest para mostrar en el grafico
   const [backtestTrades, setBacktestTrades] = useState<BacktestTrade[]>([]);
   // ID del trade seleccionado para resaltar
   const [selectedTradeId, setSelectedTradeId] = useState<number | null>(null);
+  // Estado del menú colapsable
+  const [isMenuCollapsed, setIsMenuCollapsed] = useState(false);
+  // Train/Test split para optimización (0-100, null = no mostrar)
+  const [trainTestSplit, setTrainTestSplit] = useState<number | null>(null);
+  // Estado del panel de navegación de trades
+  const [showTradeNavigator, setShowTradeNavigator] = useState(false);
+  const [selectedTradeIndex, setSelectedTradeIndex] = useState(-1);
 
   // Ref para forzar re-render del chart cuando cambian los datos
   const chartKeyRef = useRef(0);
@@ -103,14 +114,48 @@ export function Dashboard() {
 
   /**
    * Maneja la carga de datos desde ChartMenu
+   * @param candles - Velas para mostrar (sin warmup)
+   * @param volume - Volumen para mostrar (sin warmup)
+   * @param startDate - Fecha inicio
+   * @param endDate - Fecha fin
+   * @param allCandles - Todas las velas incluyendo warmup (para indicadores)
+   * @param warmup - Número de velas de warmup
    */
   const handleDataLoaded = useCallback(
-    (candles: CandleData[], volume: VolumeData[], startDate?: Date, endDate?: Date) => {
-      const ohlcvData = convertToOHLCVData(candles, volume);
-      setChartData(ohlcvData);
+    (
+      candles: CandleData[],
+      volume: VolumeData[],
+      startDate?: Date,
+      endDate?: Date,
+      allCandles?: CandleData[],
+      warmup?: number
+    ) => {
+      // Datos para mostrar (sin warmup)
+      const displayData = convertToOHLCVData(candles, volume);
+      setChartData(displayData);
+
+      // Datos para indicadores (con warmup)
+      if (allCandles && allCandles.length > 0) {
+        // Crear volume array completo (con valores vacíos para warmup si no hay volumen)
+        const fullVolume: VolumeData[] = allCandles.map((c, i) => ({
+          time: c.time,
+          value: i < (warmup || 0) ? 0 : (volume[i - (warmup || 0)]?.value || 0),
+          color: 'rgba(38, 166, 154, 0.5)',
+        }));
+        const fullData = convertToOHLCVData(allCandles, fullVolume);
+        setIndicatorData(fullData);
+        setWarmupCount(warmup || 0);
+      } else {
+        // Sin warmup, usar los mismos datos
+        setIndicatorData(displayData);
+        setWarmupCount(0);
+      }
+
       setDateRange({ start: startDate, end: endDate });
       // Forzar re-render del chart
       chartKeyRef.current += 1;
+      // Auto-colapsar menú al cargar datos
+      setIsMenuCollapsed(true);
     },
     [convertToOHLCVData]
   );
@@ -120,21 +165,45 @@ export function Dashboard() {
    */
   const handleBacktestTrades = useCallback((trades: BacktestTrade[]) => {
     setBacktestTrades(trades);
+    setSelectedTradeIndex(-1);
+    setShowTradeNavigator(trades.length > 0);
     console.log('Backtest trades loaded:', trades.length);
   }, []);
 
   /**
-   * Maneja la selección de un trade para navegar en el gráfico
+   * Maneja la selección de un trade por índice (desde el navegador de trades)
    */
-  const handleTradeSelect = useCallback((trade: BacktestTrade | null) => {
-    // Actualizar ID del trade seleccionado para resaltar
-    setSelectedTradeId(trade?.id ?? null);
+  const handleSelectTradeIndex = useCallback((index: number) => {
+    console.log('[Dashboard] handleSelectTradeIndex called:', index);
+    setSelectedTradeIndex(index);
 
-    if (trade && tradingChartRef.current) {
-      // Convertir entry_time a timestamp
-      const timestamp = new Date(trade.entry_time).getTime() / 1000;
-      tradingChartRef.current.navigateToTime(timestamp);
+    const trade = backtestTrades[index];
+    console.log('[Dashboard] Trade found:', trade ? { id: trade.id, entry_time: trade.entry_time } : null);
+    if (trade) {
+      // Actualizar ID del trade seleccionado para resaltar
+      setSelectedTradeId(trade.id);
+
+      if (tradingChartRef.current) {
+        // Convertir tiempos a timestamp
+        const entryTimestamp = new Date(trade.entry_time).getTime() / 1000;
+        const exitTimestamp = new Date(trade.exit_time).getTime() / 1000;
+        console.log('[Dashboard] Navigating to trade:', { entryTimestamp, exitTimestamp });
+        // Navegar al trade con zoom adecuado
+        tradingChartRef.current.navigateToTrade(entryTimestamp, exitTimestamp);
+      } else {
+        console.warn('[Dashboard] tradingChartRef.current is null!');
+      }
     }
+  }, [backtestTrades]);
+
+  /**
+   * Restablece el backtest (limpia trades y marcas)
+   */
+  const handleResetBacktest = useCallback(() => {
+    setBacktestTrades([]);
+    setSelectedTradeId(null);
+    setSelectedTradeIndex(-1);
+    setShowTradeNavigator(false);
   }, []);
 
   /**
@@ -214,12 +283,20 @@ export function Dashboard() {
       </header>
 
       {/* Menu de configuracion del chart */}
-      <div className={styles.menuContainer}>
+      <div className={`${styles.menuContainer} ${isMenuCollapsed ? styles.menuCollapsed : ''}`}>
+        <button
+          className={styles.menuToggle}
+          onClick={() => setIsMenuCollapsed(prev => !prev)}
+          title={isMenuCollapsed ? 'Expandir menú' : 'Colapsar menú'}
+        >
+          {isMenuCollapsed ? '▼' : '▲'}
+        </button>
         <ChartMenu
           onDataLoaded={handleDataLoaded}
           onSymbolChange={handleSymbolChange}
           onTimeframeChange={handleTimeframeChange}
           onLiveModeChange={handleLiveModeChange}
+          collapsed={isMenuCollapsed}
         />
       </div>
 
@@ -231,6 +308,8 @@ export function Dashboard() {
               ref={tradingChartRef}
               key={chartKeyRef.current}
               initialData={chartData}
+              indicatorData={indicatorData}
+              warmupCount={warmupCount}
               initialConfig={{
                 symbol: currentSymbol,
                 timeframe: currentTimeframe,
@@ -239,6 +318,7 @@ export function Dashboard() {
               className={styles.chart}
               backtestTrades={backtestTrades}
               selectedTradeId={selectedTradeId}
+              trainTestSplit={trainTestSplit}
             />
           ) : (
             <div className={styles.placeholder}>
@@ -263,9 +343,9 @@ export function Dashboard() {
           )}
         </main>
 
-        {/* Panel lateral de estrategias */}
-        {showStrategyPanel && chartData.length > 0 && (
-          <aside className={styles.sidebar}>
+        {/* Panel lateral de estrategias - siempre montado para preservar estado */}
+        {chartData.length > 0 && (
+          <aside className={`${styles.sidebar} ${!showStrategyPanel ? styles.sidebarHidden : ''}`}>
             <StrategyControl
               exchange={currentExchange}
               symbol={currentSymbol}
@@ -273,16 +353,23 @@ export function Dashboard() {
               startDate={dateRange.start}
               endDate={dateRange.end}
               onBacktestTrades={handleBacktestTrades}
-              onTradeSelect={handleTradeSelect}
+              onResetBacktest={handleResetBacktest}
+              trainTestSplit={trainTestSplit}
+              onTrainTestSplitChange={setTrainTestSplit}
             />
           </aside>
         )}
       </div>
 
-      {/* Footer con metricas (futuro) */}
-      {/* <footer className={styles.footer}>
-        <PerformanceMetrics />
-      </footer> */}
+      {/* Panel de navegación de trades - debajo del gráfico */}
+      {showTradeNavigator && backtestTrades.length > 0 && (
+        <TradeNavigatorPanel
+          trades={backtestTrades}
+          selectedIndex={selectedTradeIndex}
+          onSelectIndex={handleSelectTradeIndex}
+          onReset={handleResetBacktest}
+        />
+      )}
     </div>
   );
 }
